@@ -297,6 +297,155 @@ class ShizukuShellService : IShellService.Stub() {
             runShell("dumpsys", "deviceidle", "whitelist", "+$packageName")
         } catch (_: Throwable) {}
     }
+
+    override fun openUrl(url: String): Boolean {
+        if (!(url.startsWith("https://") || url.startsWith("http://"))) return false
+        return try {
+            val out = runShell("am", "start", "-a", "android.intent.action.VIEW", "-d", url)
+            !out.contains("Error:", ignoreCase = true)
+        } catch (e: Throwable) {
+            Log.w("ShizukuShellService", "openUrl failed", e)
+            false
+        }
+    }
+
+    override fun getRecentApps(): Array<String> {
+        return try {
+            val out = runShell("dumpsys", "activity", "recents")
+            val activeDisplayId = findScrcpyDisplayId(runShell("cmd", "display", "get-displays")) ?: 0
+            val hiddenPkgs = mutableSetOf<String>()
+            val results = mutableListOf<String>()
+            val seenPkgs = mutableSetOf<String>()
+            val excluded = setOf(
+                "com.android.systemui",
+                "org.smartshare.android",
+                "com.sec.android.app.launcher",
+                "com.google.android.apps.nexuslauncher",
+            )
+
+            // Best-effort check of tasks currently visible on the virtual display.
+            val displayTasks = mutableMapOf<Int, Int>()
+            if (activeDisplayId > 0) {
+                val actOut = runShell("dumpsys", "activity", "activities")
+                var curDid = 0
+                val dispRegex = Regex("""Display #(\d+)""")
+                val taskRegex = Regex("""\* Task\{[0-9a-f]+ #(\d+)\b""")
+                for (line in actOut.lineSequence()) {
+                    dispRegex.find(line)?.let { curDid = it.groupValues[1].toIntOrNull() ?: 0 }
+                    if (curDid == activeDisplayId) {
+                        taskRegex.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { tid ->
+                            displayTasks[tid] = curDid
+                        }
+                    }
+                }
+            }
+
+            var curTaskId = 0
+            var curIsStandard = false
+            var curPkg: String? = null
+            val recentHeader = Regex("""\* Recent #\d+: Task\{[0-9a-f]+ #(\d+) type=(\w+)""")
+            val compRegex = Regex("""mActivityComponent=([A-Za-z0-9._]+)/""")
+            val baseRegex = Regex("""baseActivity=\{([A-Za-z0-9._]+)/""")
+
+            fun flush() {
+                val pkg = curPkg
+                if (curIsStandard && curTaskId > 0 && !pkg.isNullOrBlank() &&
+                    pkg !in excluded && pkg !in hiddenPkgs && seenPkgs.add(pkg)
+                ) {
+                    val did = displayTasks[curTaskId] ?: 0
+                    results.add("$pkg|$curTaskId|$did")
+                }
+                curTaskId = 0
+                curIsStandard = false
+                curPkg = null
+            }
+
+            for (line in out.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("mHiddenTasks=")) {
+                    Regex(""":([A-Za-z0-9._]+)(?:\s|\]|,)""").findAll(trimmed).forEach {
+                        hiddenPkgs.add(it.groupValues[1])
+                    }
+                    continue
+                }
+                val hm = recentHeader.find(trimmed)
+                if (hm != null) {
+                    flush()
+                    curTaskId = hm.groupValues[1].toIntOrNull() ?: 0
+                    curIsStandard = hm.groupValues[2] == "standard"
+                    continue
+                }
+                if (curIsStandard && curPkg == null) {
+                    curPkg = compRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                        ?: baseRegex.find(trimmed)?.groupValues?.getOrNull(1)
+                }
+            }
+            flush()
+            results.take(20).toTypedArray()
+        } catch (e: Throwable) {
+            Log.w("ShizukuShellService", "getRecentApps failed", e)
+            emptyArray()
+        }
+    }
+
+    override fun launchAppOnDisplay(packageName: String, displayId: Int): Boolean {
+        if (!Regex("""^[A-Za-z0-9._]+$""").matches(packageName)) return false
+        return try {
+            val targetDid = if (displayId > 0) {
+                displayId
+            } else {
+                findScrcpyDisplayId(runShell("cmd", "display", "get-displays")) ?: 0
+            }
+            val resolved = runShell("cmd", "package", "resolve-activity", "--brief", packageName)
+                .lines()
+                .lastOrNull { it.contains("/") }
+                ?.trim()
+                ?: return false
+            val out = if (targetDid > 0) {
+                runShell("am", "start", "--display", targetDid.toString(), "-n", resolved)
+            } else {
+                runShell("am", "start", "-n", resolved)
+            }
+            !out.contains("Error:", ignoreCase = true)
+        } catch (e: Throwable) {
+            Log.w("ShizukuShellService", "launchAppOnDisplay failed", e)
+            false
+        }
+    }
+
+    override fun performCallAction(action: String, number: String): Boolean {
+        return try {
+            when (action) {
+                "answer" -> {
+                    runShell("input", "keyevent", "KEYCODE_HEADSETHOOK")
+                    true
+                }
+                "decline", "end" -> {
+                    runShell("input", "keyevent", "KEYCODE_ENDCALL")
+                    true
+                }
+                "mute" -> {
+                    runShell("input", "keyevent", "KEYCODE_MUTE")
+                    true
+                }
+                "dial" -> {
+                    val clean = number.filter { it.isDigit() || it in "+*#" }
+                    if (clean.isEmpty()) return false
+                    val out = runShell("am", "start", "-a", "android.intent.action.CALL", "-d", "tel:$clean")
+                    if (out.contains("Error:", ignoreCase = true) || out.contains("Permission", ignoreCase = true)) {
+                        val fallback = runShell("am", "start", "-a", "android.intent.action.DIAL", "-d", "tel:$clean")
+                        !fallback.contains("Error:", ignoreCase = true)
+                    } else {
+                        true
+                    }
+                }
+                else -> false
+            }
+        } catch (e: Throwable) {
+            Log.w("ShizukuShellService", "performCallAction failed", e)
+            false
+        }
+    }
 }
 
 object ShizukuStreamer {
@@ -343,7 +492,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(7)
+            .version(8)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
@@ -403,6 +552,46 @@ object ShizukuStreamer {
     fun dispatchMediaViaShell(context: Context, keyName: String): Boolean {
         return try {
             ensureBoundSync(context)?.dispatchMediaKey(keyName) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun openUrlViaShell(context: Context, url: String): Boolean {
+        return try {
+            ensureBoundSync(context)?.openUrl(url) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun getRecentAppsViaShell(context: Context): List<Triple<String, Int, Int>> {
+        return try {
+            val raw = ensureBoundSync(context)?.getRecentApps().orEmpty()
+            raw.mapNotNull { entry ->
+                val parts = entry.split('|')
+                if (parts.size < 3) return@mapNotNull null
+                val pkg = parts[0]
+                val tid = parts[1].toIntOrNull() ?: return@mapNotNull null
+                val did = parts[2].toIntOrNull() ?: 0
+                Triple(pkg, tid, did)
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun launchAppOnDisplayViaShell(context: Context, packageName: String, displayId: Int): Boolean {
+        return try {
+            ensureBoundSync(context)?.launchAppOnDisplay(packageName, displayId) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun performCallActionViaShell(context: Context, action: String, number: String = ""): Boolean {
+        return try {
+            ensureBoundSync(context)?.performCallAction(action, number) == true
         } catch (_: Throwable) {
             false
         }

@@ -26,11 +26,14 @@ import android.view.KeyEvent
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import uniffi.smartshare_core.FfiAppEntry
+import uniffi.smartshare_core.FfiCallActionKind
+import uniffi.smartshare_core.FfiCallState
 import uniffi.smartshare_core.FfiDiscoveredPeer
 import uniffi.smartshare_core.FfiException
 import uniffi.smartshare_core.FfiMediaAction
 import uniffi.smartshare_core.FfiNodeEvent
 import uniffi.smartshare_core.FfiPairedDevice
+import uniffi.smartshare_core.FfiRecentAppEntry
 import uniffi.smartshare_core.SmartShareHandle
 import java.io.File
 import java.util.concurrent.Executors
@@ -154,11 +157,7 @@ object SmartShareCoreBridge {
                 onStatusEvent?.invoke("Received ${ev.relativePath} → Downloads/SmartShare")
             }
             is FfiNodeEvent.HandoffUrlReceived -> {
-                if (ev.url.startsWith("https://") || ev.url.startsWith("http://")) {
-                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(ev.url))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(viewIntent)
-                }
+                handleIncomingUrl(context, ev.fromName, ev.url, ev.title)
             }
             is FfiNodeEvent.MediaControlReceived -> {
                 dispatchMedia(context, ev.action)
@@ -201,6 +200,54 @@ object SmartShareCoreBridge {
                         tunnelId = ev.tunnelId,
                         socketName = ev.socketName,
                     )
+                }
+            }
+            is FfiNodeEvent.RecentAppsRequested -> {
+                ioExecutor.execute {
+                    val raw = if (ClipboardBridge.isShizukuAvailable()) {
+                        ShizukuStreamer.getRecentAppsViaShell(context)
+                    } else {
+                        emptyList()
+                    }
+                    val pm = context.packageManager
+                    val entries = raw.map { (pkg, tid, did) ->
+                        val label = try {
+                            val ai = pm.getApplicationInfo(pkg, 0)
+                            pm.getApplicationLabel(ai).toString()
+                        } catch (_: Throwable) {
+                            pkg.substringAfterLast('.')
+                        }
+                        FfiRecentAppEntry(
+                            packageName = pkg,
+                            label = label,
+                            taskId = tid.toUInt(),
+                            displayId = did.toUInt(),
+                        )
+                    }
+                    try {
+                        handle?.setLocalRecentApps(entries)
+                    } catch (_: Throwable) {}
+                }
+            }
+            is FfiNodeEvent.LaunchAppOnDisplayRequested -> {
+                ioExecutor.execute {
+                    val ok = if (ClipboardBridge.isShizukuAvailable()) {
+                        ShizukuStreamer.launchAppOnDisplayViaShell(
+                            context,
+                            ev.packageName,
+                            ev.displayId.toInt(),
+                        )
+                    } else {
+                        false
+                    }
+                    onStatusEvent?.invoke(
+                        if (ok) "Opened ${ev.packageName}" else "Start Shizuku to switch apps remotely",
+                    )
+                }
+            }
+            is FfiNodeEvent.CallActionReceived -> {
+                ioExecutor.execute {
+                    handleIncomingCallAction(context, ev.action, ev.number.orEmpty())
                 }
             }
             is FfiNodeEvent.Error -> {
@@ -306,6 +353,97 @@ object SmartShareCoreBridge {
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Notification sync failed", e)
+            }
+        }
+    }
+
+    fun sendCallEvent(state: FfiCallState, callerName: String, callerNumber: String) {
+        val h = handle ?: return
+        val now = System.currentTimeMillis()
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendCallEvent(dev.deviceId, state, callerName, callerNumber, now)
+                }
+            } catch (e: Throwable) {
+                Log.d(TAG, "Call event sync failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun handleIncomingUrl(context: Context, fromName: String, url: String, title: String?) {
+        if (!(url.startsWith("https://") || url.startsWith("http://"))) return
+        ioExecutor.execute {
+            val openedViaShizuku = ClipboardBridge.isShizukuAvailable() &&
+                ShizukuStreamer.openUrlViaShell(context, url)
+            if (openedViaShizuku) {
+                onStatusEvent?.invoke("Opened link from $fromName")
+                return@execute
+            }
+            // Fallback when Shizuku isn't running: bypass BAL with a clickable notification.
+            val mgr = context.getSystemService(NotificationManager::class.java)
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pi = PendingIntent.getActivity(
+                context,
+                url.hashCode(),
+                viewIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notif = Notification.Builder(context, RX_CHANNEL_ID)
+                .setContentTitle(title?.takeIf { it.isNotBlank() } ?: "Link from $fromName")
+                .setContentText(url)
+                .setSmallIcon(android.R.drawable.ic_menu_compass)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            mgr.notify(url.hashCode(), notif)
+            onStatusEvent?.invoke("Tap notification to open link from $fromName")
+        }
+    }
+
+    private fun handleIncomingCallAction(
+        context: Context,
+        action: FfiCallActionKind,
+        number: String,
+    ) {
+        val name = when (action) {
+            FfiCallActionKind.ANSWER -> "answer"
+            FfiCallActionKind.DECLINE -> "decline"
+            FfiCallActionKind.END -> "end"
+            FfiCallActionKind.MUTE -> "mute"
+            FfiCallActionKind.DIAL -> "dial"
+        }
+        if (name != "dial" && SmartShareNotificationListener.invokeCallAction(name)) {
+            onStatusEvent?.invoke("Call action: $name")
+            return
+        }
+        if (ClipboardBridge.isShizukuAvailable() &&
+            ShizukuStreamer.performCallActionViaShell(context, name, number)
+        ) {
+            onStatusEvent?.invoke("Call action: $name")
+            return
+        }
+        if (name == "dial") {
+            val clean = number.filter { it.isDigit() || it in "+*#" }
+            if (clean.isNotEmpty()) {
+                val mgr = context.getSystemService(NotificationManager::class.java)
+                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$clean"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val pi = PendingIntent.getActivity(
+                    context,
+                    clean.hashCode(),
+                    dialIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val notif = Notification.Builder(context, RX_CHANNEL_ID)
+                    .setContentTitle("Dial $clean")
+                    .setContentText("Tap to open dialer")
+                    .setSmallIcon(android.R.drawable.ic_menu_call)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build()
+                mgr.notify(clean.hashCode(), notif)
             }
         }
     }

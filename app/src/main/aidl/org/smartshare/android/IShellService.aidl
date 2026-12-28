@@ -14,4 +14,8 @@ interface IShellService {
     Bundle readPrimaryClip() = 7;
     boolean dispatchMediaKey(String keyName) = 8;
     void grantBackgroundCapabilities(String packageName) = 9;
+    boolean openUrl(String url) = 10;
+    String[] getRecentApps() = 11;
+    boolean launchAppOnDisplay(String packageName, int displayId) = 12;
+    boolean performCallAction(String action, String number) = 13;
 }
