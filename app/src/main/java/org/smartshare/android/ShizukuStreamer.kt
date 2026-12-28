@@ -20,8 +20,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Shell-privileged service running inside Shizuku (ADB UID) to launch scrcpy-server
- * and bridge `localabstract:scrcpy*` sockets bidirectionally across ParcelFileDescriptor
- * socketpairs for full mouse/touch/keyboard control, flex-display resizing, and audio.
+ * and bridge `localabstract:scrcpy*` sockets bidirectionally with smart flushing.
  */
 class ShizukuShellService : IShellService.Stub() {
     @Volatile
@@ -73,7 +72,7 @@ class ShizukuShellService : IShellService.Stub() {
             try {
                 localSocket.use { ls ->
                     ParcelFileDescriptor.AutoCloseOutputStream(destFd).use { out ->
-                        pumpFlush(ls.inputStream, out)
+                        pumpSmart(ls.inputStream, out)
                     }
                 }
             } catch (_: Throwable) {}
@@ -96,7 +95,7 @@ class ShizukuShellService : IShellService.Stub() {
         Thread({
             try {
                 ParcelFileDescriptor.AutoCloseOutputStream(outDup).use { appOut ->
-                    pumpFlush(localSocket.inputStream, appOut)
+                    pumpSmart(localSocket.inputStream, appOut)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -108,7 +107,7 @@ class ShizukuShellService : IShellService.Stub() {
         Thread({
             try {
                 ParcelFileDescriptor.AutoCloseInputStream(sockFd).use { appIn ->
-                    pumpFlush(appIn, localSocket.outputStream)
+                    pumpSmart(appIn, localSocket.outputStream)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -134,13 +133,15 @@ class ShizukuShellService : IShellService.Stub() {
         return null
     }
 
-    private fun pumpFlush(input: InputStream, output: OutputStream) {
-        val buf = ByteArray(16 * 1024)
+    private fun pumpSmart(input: InputStream, output: OutputStream) {
+        val buf = ByteArray(64 * 1024)
         while (true) {
             val n = input.read(buf)
             if (n <= 0) break
             output.write(buf, 0, n)
-            output.flush()
+            if (input.available() == 0) {
+                output.flush()
+            }
         }
     }
 
@@ -227,7 +228,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(4)
+            .version(5)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
@@ -271,59 +272,22 @@ object ShizukuStreamer {
                 Log.w(TAG, "Shizuku shell service unavailable for tunnel $socketName")
                 return@Thread
             }
-            val quicStream = try {
-                FfiAppStream.acceptTunnel(handle, tunnelId, 5000u)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Failed accepting QUIC tunnel $tunnelId", e)
-                return@Thread
-            }
 
             val pair = ParcelFileDescriptor.createSocketPair()
             val appFd = pair[0]
             val shellFd = pair[1]
             if (!shell.bridgeLocalSocket(shellFd, socketName)) {
                 appFd.close()
-                quicStream.finish()
-                quicStream.close()
                 Log.e(TAG, "Failed bridging localabstract:$socketName")
                 return@Thread
             }
 
-            val appOutDup = appFd.dup()
-            // Upload: localabstract -> QUIC (video / audio)
-            val up = Thread({
-                try {
-                    ParcelFileDescriptor.AutoCloseInputStream(appFd).use { input ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            quicStream.writeChunk(buf.copyOf(n))
-                        }
-                    }
-                    quicStream.finish()
-                } catch (_: Throwable) {
-                } finally {
-                    try { quicStream.close() } catch (_: Throwable) {}
-                }
-            }, "quic-up-$socketName")
-
-            // Download: QUIC -> localabstract (control touch/mouse/keyboard)
-            val dn = Thread({
-                try {
-                    ParcelFileDescriptor.AutoCloseOutputStream(appOutDup).use { output ->
-                        while (true) {
-                            val chunk = quicStream.readChunk(16384u)
-                            if (chunk.isEmpty()) break
-                            output.write(chunk)
-                            output.flush()
-                        }
-                    }
-                } catch (_: Throwable) {}
-            }, "quic-dn-$socketName")
-
-            up.start()
-            dn.start()
+            // Hand raw Unix socket FD straight to Rust Tokio async copy_bidirectional (zero JNA per-chunk overhead!).
+            try {
+                handle.pumpTunnelFd(tunnelId, appFd.detachFd(), 5000u)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed pumping tunnel $tunnelId into Rust", e)
+            }
         }, "tunnel-init-$socketName").start()
     }
 
