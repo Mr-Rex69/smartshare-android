@@ -13,13 +13,15 @@ import rikka.shizuku.Shizuku
 import uniffi.smartshare_core.FfiAppStream
 import uniffi.smartshare_core.SmartShareHandle
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
  * Shell-privileged service running inside Shizuku (ADB UID) to launch scrcpy-server
- * (`new_display + vd_destroy_content=false + raw_stream=true`), bridge `localabstract:scrcpy`
- * across a ParcelFileDescriptor socketpair, and start the requested app onto the VirtualDisplay.
+ * and bridge `localabstract:scrcpy*` sockets bidirectionally across ParcelFileDescriptor
+ * socketpairs for full mouse/touch/keyboard control, flex-display resizing, and audio.
  */
 class ShizukuShellService : IShellService.Stub() {
     @Volatile
@@ -63,29 +65,15 @@ class ShizukuShellService : IShellService.Stub() {
     }
 
     override fun bridgeScrcpyVideo(destFd: ParcelFileDescriptor, packageName: String): Boolean {
-        val localSocket = LocalSocket()
-        var connected = false
-        for (attempt in 0 until 50) {
-            try {
-                localSocket.connect(
-                    LocalSocketAddress("scrcpy", LocalSocketAddress.Namespace.ABSTRACT),
-                )
-                connected = true
-                break
-            } catch (_: Throwable) {
-                Thread.sleep(50)
-            }
-        }
-        if (!connected) {
+        val localSocket = connectLocalAbstract("scrcpy") ?: run {
             destFd.close()
             return false
         }
-
         Thread({
             try {
                 localSocket.use { ls ->
                     ParcelFileDescriptor.AutoCloseOutputStream(destFd).use { out ->
-                        ls.inputStream.copyTo(out, bufferSize = 32 * 1024)
+                        pumpFlush(ls.inputStream, out)
                     }
                 }
             } catch (_: Throwable) {}
@@ -95,6 +83,65 @@ class ShizukuShellService : IShellService.Stub() {
             Thread({ launchPackageOnVirtualDisplay(packageName) }, "shizuku-launch-app").start()
         }
         return true
+    }
+
+    override fun bridgeLocalSocket(sockFd: ParcelFileDescriptor, socketName: String): Boolean {
+        val localSocket = connectLocalAbstract(socketName) ?: run {
+            sockFd.close()
+            return false
+        }
+        val outDup = sockFd.dup()
+
+        // Device -> App (video / audio / clipboard responses)
+        Thread({
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(outDup).use { appOut ->
+                    pumpFlush(localSocket.inputStream, appOut)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { localSocket.close() } catch (_: Throwable) {}
+            }
+        }, "shizuku-up-$socketName").start()
+
+        // App -> Device (touch / mouse / keyboard / scroll / control messages)
+        Thread({
+            try {
+                ParcelFileDescriptor.AutoCloseInputStream(sockFd).use { appIn ->
+                    pumpFlush(appIn, localSocket.outputStream)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { localSocket.shutdownOutput() } catch (_: Throwable) {}
+            }
+        }, "shizuku-dn-$socketName").start()
+
+        return true
+    }
+
+    private fun connectLocalAbstract(socketName: String): LocalSocket? {
+        val localSocket = LocalSocket()
+        for (attempt in 0 until 60) {
+            try {
+                localSocket.connect(
+                    LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT),
+                )
+                return localSocket
+            } catch (_: Throwable) {
+                Thread.sleep(50)
+            }
+        }
+        return null
+    }
+
+    private fun pumpFlush(input: InputStream, output: OutputStream) {
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            output.write(buf, 0, n)
+            output.flush()
+        }
     }
 
     private fun launchPackageOnVirtualDisplay(packageName: String) {
@@ -180,7 +227,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(3)
+            .version(4)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
@@ -199,6 +246,87 @@ object ShizukuStreamer {
         }
     }
 
+    fun launchScrcpyRawArgs(context: Context, argsLine: String) {
+        val jar = ensureServerJar(context) ?: run {
+            Log.w(TAG, "scrcpy-server.jar missing from assets/filesDir")
+            return
+        }
+        val shell = ensureBoundSync(context) ?: run {
+            Log.w(TAG, "Shizuku shell service unavailable; grant Shizuku permission first")
+            return
+        }
+        val jarFd = ParcelFileDescriptor.open(jar, ParcelFileDescriptor.MODE_READ_ONLY)
+        val code = jarFd.use { fd -> shell.launchScrcpyServer(fd, argsLine.trim()) }
+        Log.i(TAG, "Launched scrcpy-server with code=$code args=$argsLine")
+    }
+
+    fun bridgeTunnel(
+        context: Context,
+        handle: SmartShareHandle,
+        tunnelId: String,
+        socketName: String,
+    ) {
+        Thread({
+            val shell = ensureBoundSync(context) ?: run {
+                Log.w(TAG, "Shizuku shell service unavailable for tunnel $socketName")
+                return@Thread
+            }
+            val quicStream = try {
+                FfiAppStream.acceptTunnel(handle, tunnelId, 5000u)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed accepting QUIC tunnel $tunnelId", e)
+                return@Thread
+            }
+
+            val pair = ParcelFileDescriptor.createSocketPair()
+            val appFd = pair[0]
+            val shellFd = pair[1]
+            if (!shell.bridgeLocalSocket(shellFd, socketName)) {
+                appFd.close()
+                quicStream.finish()
+                quicStream.close()
+                Log.e(TAG, "Failed bridging localabstract:$socketName")
+                return@Thread
+            }
+
+            val appOutDup = appFd.dup()
+            // Upload: localabstract -> QUIC (video / audio)
+            val up = Thread({
+                try {
+                    ParcelFileDescriptor.AutoCloseInputStream(appFd).use { input ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            quicStream.writeChunk(buf.copyOf(n))
+                        }
+                    }
+                    quicStream.finish()
+                } catch (_: Throwable) {
+                } finally {
+                    try { quicStream.close() } catch (_: Throwable) {}
+                }
+            }, "quic-up-$socketName")
+
+            // Download: QUIC -> localabstract (control touch/mouse/keyboard)
+            val dn = Thread({
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(appOutDup).use { output ->
+                        while (true) {
+                            val chunk = quicStream.readChunk(16384u)
+                            if (chunk.isEmpty()) break
+                            output.write(chunk)
+                            output.flush()
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }, "quic-dn-$socketName")
+
+            up.start()
+            dn.start()
+        }, "tunnel-init-$socketName").start()
+    }
+
     fun startAppStream(
         context: Context,
         handle: SmartShareHandle,
@@ -208,15 +336,8 @@ object ShizukuStreamer {
         height: Int,
         dpi: Int,
     ) {
-        val jar = ensureServerJar(context) ?: run {
-            Log.w(TAG, "scrcpy-server.jar missing from assets/filesDir (session=$sessionId)")
-            return
-        }
-
-        val shell = ensureBoundSync(context) ?: run {
-            Log.w(TAG, "Shizuku shell service unavailable; grant Shizuku permission first")
-            return
-        }
+        val jar = ensureServerJar(context) ?: return
+        val shell = ensureBoundSync(context) ?: return
 
         val displaySpec = "${width}x${height}/$dpi"
         val args = buildString {
@@ -228,18 +349,13 @@ object ShizukuStreamer {
         }
         val jarFd = ParcelFileDescriptor.open(jar, ParcelFileDescriptor.MODE_READ_ONLY)
         val code = jarFd.use { fd -> shell.launchScrcpyServer(fd, args.trim()) }
-        if (code != 0) {
-            Log.e(TAG, "scrcpy-server failed to start (code=$code)")
-            return
-        }
+        if (code != 0) return
 
         val pipe = ParcelFileDescriptor.createSocketPair()
         val readFd = pipe[0]
         val writeFd = pipe[1]
-
         if (!shell.bridgeScrcpyVideo(writeFd, packageName.orEmpty())) {
             readFd.close()
-            Log.e(TAG, "Failed to bridge localabstract:scrcpy socket")
             return
         }
 
