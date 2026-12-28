@@ -6,5 +6,6 @@ interface IShellService {
     void destroy() = 16777114;
     int launchScrcpyServer(in ParcelFileDescriptor serverJarFd, String argsLine) = 1;
     boolean bridgeScrcpyVideo(in ParcelFileDescriptor destFd, String packageName) = 2;
-    void stopScrcpyServer() = 3;
+    boolean bridgeLocalSocket(in ParcelFileDescriptor sockFd, String socketName) = 3;
+    void stopScrcpyServer() = 4;
 }
