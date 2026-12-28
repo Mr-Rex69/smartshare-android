@@ -1,43 +1,85 @@
 package org.smartshare.android
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.KeyEvent
+import androidx.core.content.FileProvider
+import uniffi.smartshare_core.FfiAppEntry
+import uniffi.smartshare_core.FfiDiscoveredPeer
 import uniffi.smartshare_core.FfiException
+import uniffi.smartshare_core.FfiMediaAction
+import uniffi.smartshare_core.FfiNodeEvent
+import uniffi.smartshare_core.FfiPairedDevice
 import uniffi.smartshare_core.SmartShareHandle
 import java.io.File
 import java.util.concurrent.Executors
 
 /**
  * Kotlin wrapper around UniFFI-generated `SmartShareHandle` from `../smartshare-core`.
- * Bindings are emitted into `uniffi.smartshare_core` by `scripts/build-rust.sh` (or CI).
+ * Handles background event pumping, clipboard sync, file staging, handoff, media, and ring.
  */
 object SmartShareCoreBridge {
     private const val TAG = "SmartShareCoreBridge"
+    private const val RX_CHANNEL_ID = "smartshare_received"
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var handle: SmartShareHandle? = null
 
+    @Volatile
+    private var running = false
+    private var activeRingtone: Ringtone? = null
+
+    @Volatile
+    var onStatusEvent: ((String) -> Unit)? = null
+
     fun start(context: Context) {
         if (handle != null) return
+        val appContext = context.applicationContext
         ioExecutor.execute {
             if (handle != null) return@execute
             try {
-                val cfgDir = File(context.filesDir, "smartshare-cfg").apply { mkdirs() }
-                val rxBase = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: context.filesDir
+                val cfgDir = File(appContext.filesDir, "smartshare-cfg").apply { mkdirs() }
+                val rxBase = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: appContext.filesDir
                 val rxDir = File(rxBase, "SmartShare").apply { mkdirs() }
-                handle = SmartShareHandle.start(
+
+                val h = SmartShareHandle.start(
                     configDir = cfgDir.absolutePath,
                     receiveDir = rxDir.absolutePath,
                     deviceName = Build.MODEL,
                     bindPort = 49200u,
                 )
-                Log.i(TAG, "SmartShare core started, id=${handle?.deviceId()}")
+                handle = h
+                running = true
+
+                // Publish launchable Android apps so Linux can list and stream them.
+                h.setLocalApps(AppCatalog.listLaunchableApps(appContext))
+
+                mainHandler.post {
+                    ClipboardBridge.registerListener(appContext) { text ->
+                        sendClipboardText(text)
+                    }
+                }
+                startEventPump(appContext, h)
+                Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed to start SmartShare core", e)
             }
@@ -45,12 +87,101 @@ object SmartShareCoreBridge {
     }
 
     fun stop() {
+        running = false
         ioExecutor.execute {
+            activeRingtone?.stop()
+            activeRingtone = null
+            ShizukuStreamer.stopAppStream()
             handle?.stop()
             handle?.close()
             handle = null
             Log.i(TAG, "SmartShare core stopped")
         }
+    }
+
+    private fun startEventPump(context: Context, h: SmartShareHandle) {
+        Thread({
+            ensureRxChannel(context)
+            while (running && handle === h) {
+                val events = try {
+                    h.drainEvents(500u)
+                } catch (_: Throwable) {
+                    break
+                }
+                for (ev in events) {
+                    handleEvent(context, ev)
+                }
+            }
+        }, "smartshare-event-pump").start()
+    }
+
+    private fun handleEvent(context: Context, ev: FfiNodeEvent) {
+        when (ev) {
+            is FfiNodeEvent.Paired -> {
+                onStatusEvent?.invoke("Paired with ${ev.device.name} (SAS ${ev.sasCode})")
+            }
+            is FfiNodeEvent.ClipboardTextReceived -> {
+                mainHandler.post { ClipboardBridge.writeIncomingText(context, ev.text) }
+                onStatusEvent?.invoke("Clipboard synced from ${ev.fromName}")
+            }
+            is FfiNodeEvent.FileReceived -> {
+                postFileNotification(context, ev.relativePath, File(ev.savedPath))
+                onStatusEvent?.invoke("Received ${ev.relativePath}")
+            }
+            is FfiNodeEvent.HandoffUrlReceived -> {
+                if (ev.url.startsWith("https://") || ev.url.startsWith("http://")) {
+                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(ev.url))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(viewIntent)
+                }
+            }
+            is FfiNodeEvent.MediaControlReceived -> {
+                dispatchMedia(context, ev.action)
+            }
+            is FfiNodeEvent.RingRequested -> {
+                handleRing(context, ev.active)
+            }
+            is FfiNodeEvent.AppStreamRequested -> {
+                handle?.let { h ->
+                    ShizukuStreamer.startAppStream(
+                        context = context,
+                        handle = h,
+                        sessionId = ev.sessionId,
+                        packageName = ev.packageName,
+                        width = ev.width.toInt(),
+                        height = ev.height.toInt(),
+                        dpi = ev.dpi.toInt(),
+                    )
+                }
+            }
+            is FfiNodeEvent.AppStreamStopped -> {
+                ShizukuStreamer.stopAppStream()
+            }
+            is FfiNodeEvent.Error -> {
+                onStatusEvent?.invoke("Error: ${ev.message}")
+            }
+            else -> {}
+        }
+    }
+
+    fun isRunning(): Boolean = handle != null
+
+    fun pairedDevices(): List<FfiPairedDevice> = try {
+        handle?.pairedDevices().orEmpty()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun discoveredPeers(): List<FfiDiscoveredPeer> = try {
+        handle?.discoveredPeers().orEmpty()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun setPairingMode(enabled: Boolean) {
+        try {
+            handle?.setPairingMode(enabled)
+        } catch (_: Throwable) {}
     }
 
     fun pairWithUri(uri: String): String {
@@ -65,11 +196,18 @@ object SmartShareCoreBridge {
         }
     }
 
-    fun sendClipboardText(text: String) {
-        val h = handle ?: run {
-            Log.w(TAG, "Cannot send clipboard: core not started")
-            return
+    fun pairWithAddr(addr: String): String {
+        val h = handle ?: return "Start the SmartShare service first."
+        return try {
+            val paired = h.pairWithAddr(addr)
+            "Paired with ${paired.name} [${paired.deviceId}]"
+        } catch (e: Throwable) {
+            "Pairing failed: ${e.message}"
         }
+    }
+
+    fun sendClipboardText(text: String) {
+        val h = handle ?: return
         ioExecutor.execute {
             try {
                 for (dev in h.pairedDevices()) {
@@ -79,6 +217,72 @@ object SmartShareCoreBridge {
                 Log.e(TAG, "Clipboard sync failed", e)
             }
         }
+    }
+
+    fun sendHandoffUrl(url: String) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendHandoffUrl(dev.deviceId, url, null)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Handoff failed", e)
+            }
+        }
+    }
+
+    fun sendNotification(
+        id: String,
+        appName: String,
+        title: String,
+        body: String,
+        canReply: Boolean,
+    ) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendNotification(dev.deviceId, id, appName, title, body, canReply)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Notification sync failed", e)
+            }
+        }
+    }
+
+    fun sendMediaControl(action: FfiMediaAction) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendMediaControl(dev.deviceId, action)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Media control failed", e)
+            }
+        }
+    }
+
+    fun ringPairedDevices(active: Boolean) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.ringDevice(dev.deviceId, active)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Ring request failed", e)
+            }
+        }
+    }
+
+    fun refreshLocalApps(context: Context): List<FfiAppEntry> {
+        val apps = AppCatalog.listLaunchableApps(context)
+        try {
+            handle?.setLocalApps(apps)
+        } catch (_: Throwable) {}
+        return apps
     }
 
     fun sendUris(context: Context, uris: List<Uri>) {
@@ -100,6 +304,78 @@ object SmartShareCoreBridge {
                 Log.e(TAG, "File transfer failed", e)
             }
         }
+    }
+
+    private fun dispatchMedia(context: Context, action: FfiMediaAction) {
+        val am = context.getSystemService(AudioManager::class.java) ?: return
+        when (action) {
+            FfiMediaAction.PLAY_PAUSE -> sendKey(am, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            FfiMediaAction.NEXT -> sendKey(am, KeyEvent.KEYCODE_MEDIA_NEXT)
+            FfiMediaAction.PREVIOUS -> sendKey(am, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            FfiMediaAction.STOP -> sendKey(am, KeyEvent.KEYCODE_MEDIA_STOP)
+            FfiMediaAction.VOLUME_UP -> am.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            FfiMediaAction.VOLUME_DOWN -> am.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            FfiMediaAction.MUTE -> am.adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    private fun sendKey(am: AudioManager, keyCode: Int) {
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    private fun handleRing(context: Context, active: Boolean) {
+        mainHandler.post {
+            if (!active) {
+                activeRingtone?.stop()
+                activeRingtone = null
+                return@post
+            }
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            activeRingtone?.stop()
+            activeRingtone = RingtoneManager.getRingtone(context, uri)?.also { it.play() }
+            val vib = context.getSystemService(Vibrator::class.java)
+            vib?.vibrate(VibrationEffect.createOneShot(800, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
+
+    private fun ensureRxChannel(context: Context) {
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            RX_CHANNEL_ID,
+            "Received Files",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        )
+        mgr.createNotificationChannel(channel)
+    }
+
+    private fun postFileNotification(context: Context, relPath: String, file: File) {
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        val contentUri = try {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (_: Throwable) {
+            null
+        }
+        val builder = Notification.Builder(context, RX_CHANNEL_ID)
+            .setContentTitle("Received via SmartShare")
+            .setContentText(relPath)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setAutoCancel(true)
+
+        if (contentUri != null) {
+            val openIntent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(contentUri, "*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val pi = PendingIntent.getActivity(
+                context,
+                relPath.hashCode(),
+                openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.setContentIntent(pi)
+        }
+        mgr.notify(relPath.hashCode(), builder.build())
     }
 
     private fun stageUrisToCache(context: Context, uris: List<Uri>): List<File> {

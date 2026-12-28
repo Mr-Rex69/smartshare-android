@@ -1,22 +1,31 @@
 package org.smartshare.android
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.smartshare_core.FfiMediaAction
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Handle smartshare://pair?... deep links from scanning Linux QR code.
         val pairingUri = intent?.data?.takeIf { it.scheme == "smartshare" }?.toString()
 
         setContent {
@@ -43,11 +52,42 @@ private fun SmartShareApp(
     onStopDaemon: () -> Unit,
     onSendClipboard: () -> Unit,
 ) {
-    var tab by remember { mutableIntStateOf(0) }
-    var daemonRunning by remember { mutableStateOf(false) }
-    var pairingInput by remember { mutableStateOf(initialPairingUri ?: "") }
-    var statusText by remember { mutableStateOf("Ready — pair with your Linux PC over LAN.") }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    var tab by remember { mutableIntStateOf(0) }
+    var daemonRunning by remember { mutableStateOf(SmartShareCoreBridge.isRunning()) }
+    var pairingInput by remember { mutableStateOf(initialPairingUri ?: "") }
+    var handoffInput by remember { mutableStateOf("https://") }
+    var statusText by remember { mutableStateOf("Ready — start daemon and pair with your Linux PC.") }
+    var pairedList by remember { mutableStateOf(SmartShareCoreBridge.pairedDevices()) }
+    var discoveredList by remember { mutableStateOf(SmartShareCoreBridge.discoveredPeers()) }
+    var appList by remember { mutableStateOf(AppCatalog.listLaunchableApps(context)) }
+
+    DisposableEffect(Unit) {
+        SmartShareCoreBridge.onStatusEvent = { msg ->
+            statusText = msg
+            pairedList = SmartShareCoreBridge.pairedDevices()
+            discoveredList = SmartShareCoreBridge.discoveredPeers()
+        }
+        onDispose { SmartShareCoreBridge.onStatusEvent = null }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        onStartDaemon()
+        daemonRunning = true
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            SmartShareCoreBridge.sendUris(context, uris)
+            statusText = "Streaming ${uris.size} selected file(s) to paired PC..."
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -74,22 +114,37 @@ private fun SmartShareApp(
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Text(statusText, style = MaterialTheme.typography.bodySmall)
+
             when (tab) {
                 0 -> {
-                    Text("Local P2P Service", style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
                             if (daemonRunning) {
                                 onStopDaemon()
                                 daemonRunning = false
                             } else {
-                                onStartDaemon()
-                                daemonRunning = true
+                                val perms = buildList {
+                                    add(Manifest.permission.BLUETOOTH_SCAN)
+                                    add(Manifest.permission.BLUETOOTH_CONNECT)
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        add(Manifest.permission.POST_NOTIFICATIONS)
+                                        add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                                    }
+                                }.toTypedArray()
+                                permissionLauncher.launch(perms)
                             }
                         }) {
                             Text(if (daemonRunning) "Stop Daemon" else "Start Daemon")
                         }
+                        OutlinedButton(onClick = {
+                            pairedList = SmartShareCoreBridge.pairedDevices()
+                            discoveredList = SmartShareCoreBridge.discoveredPeers()
+                        }) {
+                            Text("Refresh")
+                        }
                     }
+
                     OutlinedTextField(
                         value = pairingInput,
                         onValueChange = { pairingInput = it },
@@ -106,46 +161,129 @@ private fun SmartShareApp(
                                 statusText = withContext(Dispatchers.IO) {
                                     SmartShareCoreBridge.pairWithUri(target)
                                 }
+                                pairedList = SmartShareCoreBridge.pairedDevices()
                             }
                         },
                     ) {
                         Text("Pair with Linux PC")
                     }
-                    Text(statusText, style = MaterialTheme.typography.bodySmall)
+
+                    Text("Paired Devices (${pairedList.size})", style = MaterialTheme.typography.titleMedium)
+                    for (dev in pairedList) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text("${dev.name} (${dev.os})", style = MaterialTheme.typography.titleSmall)
+                                Text(dev.deviceId, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+
+                    Text("Nearby mDNS (${discoveredList.size})", style = MaterialTheme.typography.titleMedium)
+                    for (peer in discoveredList) {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column {
+                                    Text("${peer.name} (${peer.os})")
+                                    Text(peer.addr, style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        statusText = withContext(Dispatchers.IO) {
+                                            SmartShareCoreBridge.pairWithAddr(peer.addr)
+                                        }
+                                        pairedList = SmartShareCoreBridge.pairedDevices()
+                                    }
+                                }) {
+                                    Text("Pair")
+                                }
+                            }
+                        }
+                    }
                 }
 
                 1 -> {
-                    Text("Universal Clipboard", style = MaterialTheme.typography.titleMedium)
-                    Button(onClick = onSendClipboard) {
-                        Text("Push Current Clipboard to PC")
+                    Text("Files, Clipboard & Handoff", style = MaterialTheme.typography.titleMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                            Text("Send Files")
+                        }
+                        OutlinedButton(onClick = onSendClipboard) {
+                            Text("Push Clipboard")
+                        }
                     }
-                    Text(
-                        "Share any file, photo, or link from Android's system Share Sheet " +
-                            "by picking SmartShare.",
-                        style = MaterialTheme.typography.bodyMedium,
+
+                    OutlinedTextField(
+                        value = handoffInput,
+                        onValueChange = { handoffInput = it },
+                        label = { Text("Handoff URL to Linux") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
                     )
+                    Button(onClick = {
+                        SmartShareCoreBridge.sendHandoffUrl(handoffInput)
+                        statusText = "Sent Handoff URL to PC"
+                    }) {
+                        Text("Open on Linux PC")
+                    }
+
+                    Text("Remote Media & Find My PC", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            SmartShareCoreBridge.sendMediaControl(FfiMediaAction.PLAY_PAUSE)
+                        }) { Text("Play/Pause") }
+                        OutlinedButton(onClick = {
+                            SmartShareCoreBridge.sendMediaControl(FfiMediaAction.NEXT)
+                        }) { Text("Next") }
+                        OutlinedButton(onClick = {
+                            SmartShareCoreBridge.ringPairedDevices(true)
+                        }) { Text("Ring PC") }
+                    }
                 }
 
                 2 -> {
-                    Text("App Streaming (Phase 2)", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Installed Apps (${appList.size})", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = {
+                            appList = SmartShareCoreBridge.refreshLocalApps(context)
+                        }) { Text("Refresh") }
+                    }
                     Text(
-                        "Chromebook-style per-app VirtualDisplay streaming powered by " +
-                            "scrcpy-server launched automatically via Shizuku (or wireless ADB) " +
-                            "into native Linux Wayland/GTK4 windows with PipeWire audio.",
-                        style = MaterialTheme.typography.bodyMedium,
+                        "Shizuku ready: ${ClipboardBridge.isShizukuAvailable()}. " +
+                            "Launch apps from Linux via `smartshare-cli launch <id> <pkg>`.",
+                        style = MaterialTheme.typography.bodySmall,
                     )
-                    Text(
-                        "Shizuku ready: ${ClipboardBridge.isShizukuAvailable()}",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(appList, key = { it.packageName }) { app ->
+                            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(app.label, style = MaterialTheme.typography.titleSmall)
+                                    Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 3 -> {
-                    Text("Settings", style = MaterialTheme.typography.titleMedium)
+                    Text("Permissions & Continuity", style = MaterialTheme.typography.titleMedium)
+                    Button(onClick = { ShizukuStreamer.requestPermissionIfNeeded() }) {
+                        Text("Grant Shizuku (App Streaming)")
+                    }
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }) {
+                        Text("Enable Notification & 2FA OTP Sync")
+                    }
                     Text(
-                        "• Core bindings: ../smartshare-core via UniFFI (run scripts/build-rust.sh)\n" +
+                        "• Core bindings: ../smartshare-core via UniFFI\n" +
                             "• Auto-accept from paired devices: enabled\n" +
-                            "• Transport: local-first QUIC + mDNS (pluggable for BLE/Wi-Fi Direct/relay)",
+                            "• Local-first QUIC + mDNS (pluggable for Quick Share / BLE / Wi-Fi Direct)",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
