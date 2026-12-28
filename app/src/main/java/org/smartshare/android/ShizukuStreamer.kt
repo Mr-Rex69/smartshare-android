@@ -16,6 +16,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -34,10 +35,15 @@ class ShizukuShellService : IShellService.Stub() {
         stopScrcpyServer()
         return try {
             val tmpJar = File("/data/local/tmp/smartshare-scrcpy.jar")
-            ParcelFileDescriptor.AutoCloseInputStream(serverJarFd).use { input ->
-                tmpJar.outputStream().use { out -> input.copyTo(out) }
+            val expectedLen = serverJarFd.statSize
+            if (tmpJar.exists() && expectedLen > 0 && tmpJar.length() == expectedLen) {
+                serverJarFd.close()
+            } else {
+                ParcelFileDescriptor.AutoCloseInputStream(serverJarFd).use { input ->
+                    tmpJar.outputStream().use { out -> input.copyTo(out) }
+                }
+                tmpJar.setReadable(true, false)
             }
-            tmpJar.setReadable(true, false)
 
             val cmd = mutableListOf(
                 "app_process",
@@ -120,14 +126,18 @@ class ShizukuShellService : IShellService.Stub() {
 
     private fun connectLocalAbstract(socketName: String): LocalSocket? {
         val localSocket = LocalSocket()
-        for (attempt in 0 until 60) {
+        for (attempt in 0 until 300) {
             try {
                 localSocket.connect(
                     LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT),
                 )
+                try {
+                    localSocket.receiveBufferSize = 256 * 1024
+                    localSocket.sendBufferSize = 256 * 1024
+                } catch (_: Throwable) {}
                 return localSocket
             } catch (_: Throwable) {
-                Thread.sleep(50)
+                Thread.sleep(10)
             }
         }
         return null
@@ -183,12 +193,48 @@ class ShizukuShellService : IShellService.Stub() {
         proc?.destroy()
         proc = null
     }
+
+    override fun grantAppOp(packageName: String, op: String): Boolean {
+        return try {
+            val p = ProcessBuilder("cmd", "appops", "set", packageName, op, "allow")
+                .redirectErrorStream(true)
+                .start()
+            p.inputStream.bufferedReader().readText()
+            p.waitFor() == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun readContentUri(uriString: String, destFd: ParcelFileDescriptor): Boolean {
+        return try {
+            val p = ProcessBuilder("content", "read", "--uri", uriString)
+                .redirectErrorStream(false)
+                .start()
+            var copied = 0L
+            ParcelFileDescriptor.AutoCloseOutputStream(destFd).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = p.inputStream.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    copied += n
+                }
+                out.flush()
+            }
+            p.waitFor() == 0 && copied > 0
+        } catch (_: Throwable) {
+            try { destFd.close() } catch (_: Throwable) {}
+            false
+        }
+    }
 }
 
 object ShizukuStreamer {
     private const val TAG = "ShizukuStreamer"
     private const val REQ_CODE = 4920
     private const val SCRCPY_VERSION = "5.2"
+    private val tunnelExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var boundService: IShellService? = null
@@ -228,7 +274,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(5)
+            .version(6)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
@@ -261,16 +307,59 @@ object ShizukuStreamer {
         Log.i(TAG, "Launched scrcpy-server with code=$code args=$argsLine")
     }
 
+    fun ensureOverlayGranted(context: Context): Boolean {
+        return try {
+            ensureBoundSync(context)?.grantAppOp(context.packageName, "SYSTEM_ALERT_WINDOW") == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun readUriBytesViaShell(context: Context, uriString: String): ByteArray? {
+        return try {
+            val shell = ensureBoundSync(context) ?: return null
+            val pipe = ParcelFileDescriptor.createPipe()
+            val readFd = pipe[0]
+            val writeFd = pipe[1]
+            val outBuf = java.io.ByteArrayOutputStream()
+            val reader = Thread({
+                try {
+                    ParcelFileDescriptor.AutoCloseInputStream(readFd).use { input ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            if (outBuf.size() + n <= 64 * 1024 * 1024) {
+                                outBuf.write(buf, 0, n)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }, "uri-pipe-reader").apply { start() }
+            val ok = try {
+                shell.readContentUri(uriString, writeFd)
+            } finally {
+                try { writeFd.close() } catch (_: Throwable) {}
+            }
+            reader.join(5000)
+            val bytes = outBuf.toByteArray()
+            if (ok && bytes.isNotEmpty()) bytes else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun bridgeTunnel(
         context: Context,
         handle: SmartShareHandle,
         tunnelId: String,
         socketName: String,
     ) {
-        Thread({
+        // Strict single-threaded FIFO connection order guarantees video -> audio -> control never swap.
+        tunnelExecutor.execute {
             val shell = ensureBoundSync(context) ?: run {
                 Log.w(TAG, "Shizuku shell service unavailable for tunnel $socketName")
-                return@Thread
+                return@execute
             }
 
             val pair = ParcelFileDescriptor.createSocketPair()
@@ -279,7 +368,7 @@ object ShizukuStreamer {
             if (!shell.bridgeLocalSocket(shellFd, socketName)) {
                 appFd.close()
                 Log.e(TAG, "Failed bridging localabstract:$socketName")
-                return@Thread
+                return@execute
             }
 
             // Hand raw Unix socket FD straight to Rust Tokio async copy_bidirectional (zero JNA per-chunk overhead!).
@@ -288,7 +377,7 @@ object ShizukuStreamer {
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed pumping tunnel $tunnelId into Rust", e)
             }
-        }, "tunnel-init-$socketName").start()
+        }
     }
 
     fun startAppStream(

@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -17,6 +19,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.FileProvider
@@ -27,6 +30,7 @@ import uniffi.smartshare_core.FfiMediaAction
 import uniffi.smartshare_core.FfiNodeEvent
 import uniffi.smartshare_core.FfiPairedDevice
 import uniffi.smartshare_core.SmartShareHandle
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -81,6 +85,11 @@ object SmartShareCoreBridge {
                     )
                 }
                 startEventPump(appContext, h)
+                if (!Settings.canDrawOverlays(appContext) && ClipboardBridge.isShizukuAvailable()) {
+                    if (ShizukuStreamer.ensureOverlayGranted(appContext)) {
+                        DropOverlayController.refresh(appContext)
+                    }
+                }
                 Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
             } catch (e: Throwable) {
                 Log.e(TAG, "Failed to start SmartShare core", e)
@@ -341,6 +350,73 @@ object SmartShareCoreBridge {
         }
     }
 
+    fun sendDropItems(
+        context: Context,
+        uris: List<Uri>,
+        fallbackText: String?,
+        onDone: (String) -> Unit,
+    ) {
+        val h = handle ?: run {
+            onDone("Start SmartShare service first")
+            return
+        }
+        val appContext = context.applicationContext
+        ioExecutor.execute {
+            var summary = "Nothing dropped to send"
+            try {
+                if (uris.isNotEmpty()) {
+                    val staged = stageUrisToCache(appContext, uris)
+                    if (staged.isNotEmpty()) {
+                        val firstFile = staged.first()
+                        val mime = appContext.contentResolver.getType(uris.first()).orEmpty()
+                        if (mime.startsWith("image/") || firstFile.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp")) {
+                            fileToPngBytes(firstFile)?.let { png ->
+                                for (dev in h.pairedDevices()) {
+                                    try { h.sendClipboardImage(dev.deviceId, "image/png", png) } catch (_: Throwable) {}
+                                }
+                            }
+                        }
+                        val paths = staged.map { it.absolutePath }
+                        for (dev in h.pairedDevices()) {
+                            h.sendPaths(dev.deviceId, paths)
+                        }
+                        staged.forEach { it.delete() }
+                        summary = "Sent ${paths.size} dropped item(s) to PC"
+                    } else if (!fallbackText.isNullOrBlank()) {
+                        for (dev in h.pairedDevices()) {
+                            h.sendClipboardText(dev.deviceId, fallbackText)
+                        }
+                        summary = "Sent text snippet to PC"
+                    } else {
+                        summary = "App blocked direct drag URI — use Share → SmartShare or Copy Image"
+                    }
+                } else if (!fallbackText.isNullOrBlank()) {
+                    for (dev in h.pairedDevices()) {
+                        h.sendClipboardText(dev.deviceId, fallbackText)
+                    }
+                    summary = "Sent dropped snippet to PC"
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Drop send failed", e)
+                summary = "Drop failed: ${e.message}"
+            } finally {
+                onDone(summary)
+            }
+        }
+    }
+
+    private fun fileToPngBytes(file: File): ByteArray? = try {
+        if (!file.exists() || file.length() > 20 * 1024 * 1024L) null
+        else BitmapFactory.decodeFile(file.absolutePath)?.let { bmp ->
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
+            bmp.recycle()
+            baos.toByteArray()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     private fun dispatchMedia(context: Context, action: FfiMediaAction) {
         val am = context.getSystemService(AudioManager::class.java) ?: return
         when (action) {
@@ -420,9 +496,26 @@ object SmartShareCoreBridge {
             val name = resolveDisplayName(context, uri) ?: "shared-$idx.bin"
             val safeName = name.replace('/', '_').replace("..", "_")
             val dest = File(outDir, safeName)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+            var wrote = false
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                    wrote = dest.length() > 0L
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Direct ContentResolver read failed for $uri: ${e.message}")
+            }
+            if (!wrote && ClipboardBridge.isShizukuAvailable()) {
+                val shellBytes = ShizukuStreamer.readUriBytesViaShell(context, uri.toString())
+                if (shellBytes != null && shellBytes.isNotEmpty()) {
+                    dest.writeBytes(shellBytes)
+                    wrote = true
+                }
+            }
+            if (wrote) {
                 result.add(dest)
+            } else {
+                dest.delete()
             }
         }
         return result

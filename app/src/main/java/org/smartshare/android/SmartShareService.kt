@@ -22,6 +22,7 @@ class SmartShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            DropOverlayController.stop(applicationContext)
             SmartShareCoreBridge.stop()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -36,7 +37,13 @@ class SmartShareService : Service() {
             .build()
         startForeground(NOTIFICATION_ID, notification)
         SmartShareCoreBridge.start(applicationContext)
+        DropOverlayController.start(applicationContext)
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        DropOverlayController.stop(applicationContext)
+        super.onDestroy()
     }
 
     private fun ensureChannel() {

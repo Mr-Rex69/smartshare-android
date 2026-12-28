@@ -8,4 +8,6 @@ interface IShellService {
     boolean bridgeScrcpyVideo(in ParcelFileDescriptor destFd, String packageName) = 2;
     boolean bridgeLocalSocket(in ParcelFileDescriptor sockFd, String socketName) = 3;
     void stopScrcpyServer() = 4;
+    boolean grantAppOp(String packageName, String op) = 5;
+    boolean readContentUri(String uriString, in ParcelFileDescriptor destFd) = 6;
 }

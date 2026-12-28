@@ -2,6 +2,7 @@ package org.smartshare.android
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -274,6 +275,25 @@ private fun SmartShareApp(
                     Text("Permissions & Continuity", style = MaterialTheme.typography.titleMedium)
                     Button(onClick = { ShizukuStreamer.requestPermissionIfNeeded() }) {
                         Text("Grant Shizuku (App Streaming)")
+                    }
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            val granted = withContext(Dispatchers.IO) {
+                                ShizukuStreamer.ensureOverlayGranted(context)
+                            }
+                            if (granted || Settings.canDrawOverlays(context)) {
+                                DropOverlayController.refresh(context)
+                                statusText = "Drag-to-PC edge drop overlay active!"
+                            } else {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}"),
+                                )
+                                context.startActivity(intent)
+                            }
+                        }
+                    }) {
+                        Text("Enable Drag-to-PC Drop Overlay")
                     }
                     OutlinedButton(onClick = {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
