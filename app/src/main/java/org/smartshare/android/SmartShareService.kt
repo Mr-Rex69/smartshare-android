@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.IBinder
 
 /**
@@ -13,6 +15,9 @@ import android.os.IBinder
  * and handling incoming files & clipboard sync seamlessly.
  */
 class SmartShareService : Service() {
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -22,6 +27,7 @@ class SmartShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            releaseWifiLocks()
             DropOverlayController.stop(applicationContext)
             SmartShareCoreBridge.stop()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -36,14 +42,55 @@ class SmartShareService : Service() {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification)
+        acquireWifiLocks()
         SmartShareCoreBridge.start(applicationContext)
         DropOverlayController.start(applicationContext)
         return START_STICKY
     }
 
     override fun onDestroy() {
+        releaseWifiLocks()
         DropOverlayController.stop(applicationContext)
         super.onDestroy()
+    }
+
+    private fun acquireWifiLocks() {
+        val wm = applicationContext.getSystemService(WifiManager::class.java) ?: return
+        try {
+            if (wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "smartshare:quic").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Throwable) {}
+        try {
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("smartshare:mdns").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) {
+                multicastLock?.acquire()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWifiLocks() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Throwable) {}
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Throwable) {}
     }
 
     private fun ensureChannel() {

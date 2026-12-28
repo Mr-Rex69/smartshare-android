@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.media.MediaScannerConnection
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -16,10 +18,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import uniffi.smartshare_core.FfiAppEntry
 import uniffi.smartshare_core.FfiDiscoveredPeer
@@ -38,7 +42,9 @@ import java.util.concurrent.Executors
 object SmartShareCoreBridge {
     private const val TAG = "SmartShareCoreBridge"
     private const val RX_CHANNEL_ID = "smartshare_received"
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val lifecycleLock = Any()
+    private val clipExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -55,41 +61,43 @@ object SmartShareCoreBridge {
         if (handle != null) return
         val appContext = context.applicationContext
         ioExecutor.execute {
-            if (handle != null) return@execute
-            try {
-                val cfgDir = File(appContext.filesDir, "smartshare-cfg").apply { mkdirs() }
-                val rxBase = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: appContext.filesDir
-                val rxDir = File(rxBase, "SmartShare").apply { mkdirs() }
+            synchronized(lifecycleLock) {
+                if (handle != null) return@synchronized
+                try {
+                    val cfgDir = File(appContext.filesDir, "smartshare-cfg").apply { mkdirs() }
+                    val rxBase = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                        ?: appContext.filesDir
+                    val rxDir = File(rxBase, "SmartShare").apply { mkdirs() }
 
-                val h = SmartShareHandle.start(
-                    configDir = cfgDir.absolutePath,
-                    receiveDir = rxDir.absolutePath,
-                    deviceName = Build.MODEL,
-                    bindPort = 49200u,
-                )
-                handle = h
-                running = true
-
-                // Publish launchable Android apps so Linux can list and stream them.
-                h.setLocalApps(AppCatalog.listLaunchableApps(appContext))
-
-                mainHandler.post {
-                    ClipboardBridge.registerListener(
-                        appContext,
-                        onTextChanged = { text -> sendClipboardText(text) },
-                        onImageChanged = { mime, bytes -> sendClipboardImage(mime, bytes) },
-                        onFileUriCopied = { uri -> sendUris(appContext, listOf(uri)) },
+                    val h = SmartShareHandle.start(
+                        configDir = cfgDir.absolutePath,
+                        receiveDir = rxDir.absolutePath,
+                        deviceName = Build.MODEL,
+                        bindPort = 49200u,
                     )
+                    handle = h
+                    running = true
+
+                    // Publish launchable Android apps so Linux can list and stream them.
+                    h.setLocalApps(AppCatalog.listLaunchableApps(appContext))
+
+                    mainHandler.post {
+                        ClipboardBridge.registerListener(
+                            appContext,
+                            onTextChanged = { text -> sendClipboardText(text) },
+                            onImageChanged = { mime, bytes -> sendClipboardImage(mime, bytes) },
+                            onFileUriCopied = { uri -> sendUris(appContext, listOf(uri)) },
+                        )
+                    }
+                    startEventPump(appContext, h)
+                    if (ClipboardBridge.isShizukuAvailable()) {
+                        ShizukuStreamer.grantBackgroundCapabilities(appContext)
+                        DropOverlayController.refresh(appContext)
+                    }
+                    Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Failed to start SmartShare core", e)
                 }
-                startEventPump(appContext, h)
-                if (ClipboardBridge.isShizukuAvailable()) {
-                    ShizukuStreamer.grantBackgroundCapabilities(appContext)
-                    DropOverlayController.refresh(appContext)
-                }
-                Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
-            } catch (e: Throwable) {
-                Log.e(TAG, "Failed to start SmartShare core", e)
             }
         }
     }
@@ -98,13 +106,15 @@ object SmartShareCoreBridge {
         running = false
         ClipboardBridge.stopWatcher()
         ioExecutor.execute {
-            activeRingtone?.stop()
-            activeRingtone = null
-            ShizukuStreamer.stopAppStream()
-            handle?.stop()
-            handle?.close()
-            handle = null
-            Log.i(TAG, "SmartShare core stopped")
+            synchronized(lifecycleLock) {
+                activeRingtone?.stop()
+                activeRingtone = null
+                ShizukuStreamer.stopAppStream()
+                handle?.stop()
+                handle?.close()
+                handle = null
+                Log.i(TAG, "SmartShare core stopped")
+            }
         }
     }
 
@@ -138,8 +148,10 @@ object SmartShareCoreBridge {
                 onStatusEvent?.invoke("Image clipboard synced from ${ev.fromName}")
             }
             is FfiNodeEvent.FileReceived -> {
-                postFileNotification(context, ev.relativePath, File(ev.savedPath))
-                onStatusEvent?.invoke("Received ${ev.relativePath}")
+                val savedFile = File(ev.savedPath)
+                val (publicUri, mime) = publishToPublicDownloads(context, ev.relativePath, savedFile)
+                postFileNotification(context, ev.relativePath, savedFile, publicUri, mime)
+                onStatusEvent?.invoke("Received ${ev.relativePath} → Downloads/SmartShare")
             }
             is FfiNodeEvent.HandoffUrlReceived -> {
                 if (ev.url.startsWith("https://") || ev.url.startsWith("http://")) {
@@ -242,7 +254,7 @@ object SmartShareCoreBridge {
 
     fun sendClipboardText(text: String) {
         val h = handle ?: return
-        ioExecutor.execute {
+        clipExecutor.execute {
             try {
                 for (dev in h.pairedDevices()) {
                     h.sendClipboardText(dev.deviceId, text)
@@ -255,7 +267,7 @@ object SmartShareCoreBridge {
 
     fun sendClipboardImage(mime: String, bytes: ByteArray) {
         val h = handle ?: return
-        ioExecutor.execute {
+        clipExecutor.execute {
             try {
                 for (dev in h.pairedDevices()) {
                     h.sendClipboardImage(dev.deviceId, mime, bytes)
@@ -469,22 +481,99 @@ object SmartShareCoreBridge {
         mgr.createNotificationChannel(channel)
     }
 
-    private fun postFileNotification(context: Context, relPath: String, file: File) {
+    private fun publishToPublicDownloads(
+        context: Context,
+        relPath: String,
+        stagedFile: File,
+    ): Pair<Uri?, String> {
+        val displayName = File(relPath).name.ifBlank { stagedFile.name }
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
+        val subDir = File(relPath).parent?.replace('\\', '/')?.trim('/')
+        val publicRelDir = if (subDir.isNullOrBlank()) {
+            "${Environment.DIRECTORY_DOWNLOADS}/SmartShare"
+        } else {
+            "${Environment.DIRECTORY_DOWNLOADS}/SmartShare/$subDir"
+        }
+
+        var insertedUri: Uri? = null
+        return try {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, publicRelDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            insertedUri = resolver.insert(collection, values)
+                ?: return null to mime
+
+            resolver.openOutputStream(insertedUri)?.use { out ->
+                stagedFile.inputStream().use { input -> input.copyTo(out) }
+            } ?: run {
+                resolver.delete(insertedUri, null, null)
+                return null to mime
+            }
+
+            val done = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(insertedUri, done, null, null)
+
+            // Index media files in Gallery via MediaScanner on the resolved public path.
+            resolver.query(
+                insertedUri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val dataPath = cursor.getString(0)
+                    if (!dataPath.isNullOrBlank()) {
+                        MediaScannerConnection.scanFile(
+                            context,
+                            arrayOf(dataPath),
+                            arrayOf(mime),
+                            null,
+                        )
+                    }
+                }
+            }
+            stagedFile.delete()
+            Log.i(TAG, "Published received file to $publicRelDir/$displayName")
+            insertedUri to mime
+        } catch (e: Throwable) {
+            Log.w(TAG, "MediaStore publish failed, keeping app-private copy: ${e.message}")
+            insertedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            null to mime
+        }
+    }
+
+    private fun postFileNotification(
+        context: Context,
+        relPath: String,
+        file: File,
+        publicUri: Uri?,
+        mime: String,
+    ) {
         val mgr = context.getSystemService(NotificationManager::class.java)
-        val contentUri = try {
+        val contentUri = publicUri ?: try {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         } catch (_: Throwable) {
             null
         }
         val builder = Notification.Builder(context, RX_CHANNEL_ID)
-            .setContentTitle("Received via SmartShare")
+            .setContentTitle("Saved to Downloads/SmartShare")
             .setContentText(relPath)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setAutoCancel(true)
 
         if (contentUri != null) {
             val openIntent = Intent(Intent.ACTION_VIEW)
-                .setDataAndType(contentUri, "*/*")
+                .setDataAndType(contentUri, mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             val pi = PendingIntent.getActivity(
                 context,
