@@ -18,8 +18,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Shell-privileged service running inside Shizuku (ADB UID) to launch scrcpy-server
- * with VirtualDisplay (`new_display + start_app + raw_stream=true`) and bridge
- * `localabstract:scrcpy` across a ParcelFileDescriptor socketpair into SmartShare's QUIC tunnel.
+ * (`new_display + vd_destroy_content=false + raw_stream=true`), bridge `localabstract:scrcpy`
+ * across a ParcelFileDescriptor socketpair, and start the requested app onto the VirtualDisplay.
  */
 class ShizukuShellService : IShellService.Stub() {
     @Volatile
@@ -29,17 +29,32 @@ class ShizukuShellService : IShellService.Stub() {
         stopScrcpyServer()
     }
 
-    override fun launchScrcpyServer(serverJarPath: String, argsLine: String): Int {
+    override fun launchScrcpyServer(serverJarFd: ParcelFileDescriptor, argsLine: String): Int {
         stopScrcpyServer()
         return try {
+            val tmpJar = File("/data/local/tmp/smartshare-scrcpy.jar")
+            ParcelFileDescriptor.AutoCloseInputStream(serverJarFd).use { input ->
+                tmpJar.outputStream().use { out -> input.copyTo(out) }
+            }
+            tmpJar.setReadable(true, false)
+
             val cmd = mutableListOf(
                 "app_process",
-                "-Djava.class.path=$serverJarPath",
                 "/",
                 "com.genymobile.scrcpy.Server",
             )
             cmd.addAll(argsLine.split(" ").filter { it.isNotBlank() })
-            proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            pb.environment()["CLASSPATH"] = tmpJar.absolutePath
+            val p = pb.start()
+            proc = p
+            Thread({
+                try {
+                    p.inputStream.bufferedReader().forEachLine { line ->
+                        Log.i("ShizukuShellService", "[scrcpy] $line")
+                    }
+                } catch (_: Throwable) {}
+            }, "shizuku-scrcpy-log").start()
             0
         } catch (e: Throwable) {
             Log.e("ShizukuShellService", "Failed to start scrcpy-server", e)
@@ -47,10 +62,10 @@ class ShizukuShellService : IShellService.Stub() {
         }
     }
 
-    override fun bridgeScrcpyVideo(destFd: ParcelFileDescriptor): Boolean {
+    override fun bridgeScrcpyVideo(destFd: ParcelFileDescriptor, packageName: String): Boolean {
         val localSocket = LocalSocket()
         var connected = false
-        for (attempt in 0 until 40) {
+        for (attempt in 0 until 50) {
             try {
                 localSocket.connect(
                     LocalSocketAddress("scrcpy", LocalSocketAddress.Namespace.ABSTRACT),
@@ -75,7 +90,45 @@ class ShizukuShellService : IShellService.Stub() {
                 }
             } catch (_: Throwable) {}
         }, "shizuku-scrcpy-pipe").start()
+
+        if (packageName.isNotBlank()) {
+            Thread({ launchPackageOnVirtualDisplay(packageName) }, "shizuku-launch-app").start()
+        }
         return true
+    }
+
+    private fun launchPackageOnVirtualDisplay(packageName: String) {
+        try {
+            var displayId: Int? = null
+            for (attempt in 0 until 20) {
+                Thread.sleep(150)
+                val out = runShell("cmd", "display", "get-displays")
+                displayId = findScrcpyDisplayId(out)
+                if (displayId != null) break
+            }
+            val did = displayId ?: return
+            val resolved = runShell("cmd", "package", "resolve-activity", "--brief", packageName)
+                .lines()
+                .lastOrNull { it.contains("/") }
+                ?.trim()
+                ?: return
+            runShell("am", "start", "--display", did.toString(), "-n", resolved)
+            Log.i("ShizukuShellService", "Launched $resolved on virtual display $did")
+        } catch (e: Throwable) {
+            Log.w("ShizukuShellService", "Failed launching $packageName on VirtualDisplay", e)
+        }
+    }
+
+    private fun findScrcpyDisplayId(output: String): Int? {
+        val regex = Regex("""Display id (\d+):\s*DisplayInfo\{"scrcpy"""")
+        return regex.find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    private fun runShell(vararg cmd: String): String {
+        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val text = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        return text
     }
 
     override fun stopScrcpyServer() {
@@ -87,6 +140,7 @@ class ShizukuShellService : IShellService.Stub() {
 object ShizukuStreamer {
     private const val TAG = "ShizukuStreamer"
     private const val REQ_CODE = 4920
+    private const val SCRCPY_VERSION = "5.2"
 
     @Volatile
     private var boundService: IShellService? = null
@@ -126,10 +180,23 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(2)
+            .version(3)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
+    }
+
+    private fun ensureServerJar(context: Context): File? {
+        val jar = File(context.filesDir, "scrcpy-server.jar")
+        if (jar.exists()) return jar
+        return try {
+            context.assets.open("scrcpy-server.jar").use { input ->
+                jar.outputStream().use { out -> input.copyTo(out) }
+            }
+            jar
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun startAppStream(
@@ -141,13 +208,8 @@ object ShizukuStreamer {
         height: Int,
         dpi: Int,
     ) {
-        val jar = File(context.filesDir, "scrcpy-server.jar")
-        if (!jar.exists()) {
-            Log.w(
-                TAG,
-                "scrcpy-server.jar not bundled at ${jar.absolutePath}; " +
-                    "drop scrcpy-server jar into filesDir for live VirtualDisplay streaming (session=$sessionId)",
-            )
+        val jar = ensureServerJar(context) ?: run {
+            Log.w(TAG, "scrcpy-server.jar missing from assets/filesDir (session=$sessionId)")
             return
         }
 
@@ -158,13 +220,14 @@ object ShizukuStreamer {
 
         val displaySpec = "${width}x${height}/$dpi"
         val args = buildString {
-            append("3.1 tunnel_forward=true raw_stream=true video_codec=h264 ")
-            append("audio=false control=false new_display=$displaySpec no_vd_destroy_content=true ")
+            append("$SCRCPY_VERSION tunnel_forward=true raw_stream=true video_codec=h264 ")
+            append("audio=false control=false ")
             if (!packageName.isNullOrBlank()) {
-                append("start_app=$packageName ")
+                append("new_display=$displaySpec vd_destroy_content=false")
             }
         }
-        val code = shell.launchScrcpyServer(jar.absolutePath, args.trim())
+        val jarFd = ParcelFileDescriptor.open(jar, ParcelFileDescriptor.MODE_READ_ONLY)
+        val code = jarFd.use { fd -> shell.launchScrcpyServer(fd, args.trim()) }
         if (code != 0) {
             Log.e(TAG, "scrcpy-server failed to start (code=$code)")
             return
@@ -174,7 +237,7 @@ object ShizukuStreamer {
         val readFd = pipe[0]
         val writeFd = pipe[1]
 
-        if (!shell.bridgeScrcpyVideo(writeFd)) {
+        if (!shell.bridgeScrcpyVideo(writeFd, packageName.orEmpty())) {
             readFd.close()
             Log.e(TAG, "Failed to bridge localabstract:scrcpy socket")
             return
