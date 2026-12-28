@@ -52,6 +52,15 @@ jobs:
           chmod +x smartshare-android/scripts/build-rust.sh
           ./smartshare-android/scripts/build-rust.sh
 
+      - name: Bundle verified scrcpy-server v5.2
+        run: |
+          mkdir -p smartshare-android/app/src/main/assets /tmp/scrcpy-dl
+          gh release download v5.2 -R Genymobile/scrcpy -p "scrcpy-server-v5.2" -p "SHA256SUMS.txt" -D /tmp/scrcpy-dl
+          (cd /tmp/scrcpy-dl && grep scrcpy-server-v5.2 SHA256SUMS.txt | sha256sum -c -)
+          cp /tmp/scrcpy-dl/scrcpy-server-v5.2 smartshare-android/app/src/main/assets/scrcpy-server.jar
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
