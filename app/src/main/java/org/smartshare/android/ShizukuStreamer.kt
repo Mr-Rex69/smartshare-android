@@ -191,6 +191,7 @@ object ShizukuStreamer {
                         quicStream.writeChunk(buf.copyOf(n))
                     }
                 }
+                quicStream.finish()
                 quicStream.close()
             } catch (e: Throwable) {
                 Log.e(TAG, "AppStream QUIC pump ended", e)
