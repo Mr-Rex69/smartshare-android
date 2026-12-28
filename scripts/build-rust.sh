@@ -18,14 +18,17 @@ if [[ "${1:-}" == "--all-abis" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-cargo ndk "${ABIS[@]}" -o "$OUT_DIR" \
-  build --manifest-path "$CORE_DIR/Cargo.toml" --features uniffi --release
+(
+  cd "$CORE_DIR"
+  cargo ndk "${ABIS[@]}" -o "$OUT_DIR" \
+    build --features uniffi --release
 
-# Build host cdylib once for uniffi-bindgen metadata extraction, then emit Kotlin bindings.
-cargo build --manifest-path "$CORE_DIR/Cargo.toml" --features uniffi --release
-cargo run --manifest-path "$CORE_DIR/Cargo.toml" --features uniffi-cli --bin uniffi-bindgen -- \
-  generate --library "$CORE_DIR/target/release/libsmartshare_core.so" \
-  --language kotlin \
-  --out-dir "$KOTLIN_OUT"
+  # Build host cdylib once for uniffi-bindgen metadata extraction, then emit Kotlin bindings.
+  cargo build --features uniffi --release
+  cargo run --features uniffi-cli --bin uniffi-bindgen -- \
+    generate --library "$CORE_DIR/target/release/libsmartshare_core.so" \
+    --language kotlin \
+    --out-dir "$KOTLIN_OUT"
+)
 
 echo "Built native libraries into $OUT_DIR and UniFFI bindings into $KOTLIN_OUT"
