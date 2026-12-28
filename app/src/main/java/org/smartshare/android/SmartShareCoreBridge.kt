@@ -74,9 +74,11 @@ object SmartShareCoreBridge {
                 h.setLocalApps(AppCatalog.listLaunchableApps(appContext))
 
                 mainHandler.post {
-                    ClipboardBridge.registerListener(appContext) { text ->
-                        sendClipboardText(text)
-                    }
+                    ClipboardBridge.registerListener(
+                        appContext,
+                        onTextChanged = { text -> sendClipboardText(text) },
+                        onImageChanged = { mime, bytes -> sendClipboardImage(mime, bytes) },
+                    )
                 }
                 startEventPump(appContext, h)
                 Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
@@ -123,6 +125,10 @@ object SmartShareCoreBridge {
             is FfiNodeEvent.ClipboardTextReceived -> {
                 mainHandler.post { ClipboardBridge.writeIncomingText(context, ev.text) }
                 onStatusEvent?.invoke("Clipboard synced from ${ev.fromName}")
+            }
+            is FfiNodeEvent.ClipboardImageReceived -> {
+                mainHandler.post { ClipboardBridge.writeIncomingImage(context, ev.mime, ev.bytes) }
+                onStatusEvent?.invoke("Image clipboard synced from ${ev.fromName}")
             }
             is FfiNodeEvent.FileReceived -> {
                 postFileNotification(context, ev.relativePath, File(ev.savedPath))
@@ -231,6 +237,19 @@ object SmartShareCoreBridge {
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Clipboard sync failed", e)
+            }
+        }
+    }
+
+    fun sendClipboardImage(mime: String, bytes: ByteArray) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendClipboardImage(dev.deviceId, mime, bytes)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Image clipboard sync failed", e)
             }
         }
     }
