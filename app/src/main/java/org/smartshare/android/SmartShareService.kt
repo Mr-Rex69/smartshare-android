@@ -35,7 +35,7 @@ class SmartShareService : Service() {
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification)
-        SmartShareCoreBridge.start(filesDir.absolutePath)
+        SmartShareCoreBridge.start(applicationContext)
         return START_STICKY
     }
 

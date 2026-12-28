@@ -8,6 +8,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,6 +47,7 @@ private fun SmartShareApp(
     var daemonRunning by remember { mutableStateOf(false) }
     var pairingInput by remember { mutableStateOf(initialPairingUri ?: "") }
     var statusText by remember { mutableStateOf("Ready — pair with your Linux PC over LAN.") }
+    val scope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
@@ -96,7 +100,13 @@ private fun SmartShareApp(
                     Button(
                         enabled = pairingInput.startsWith("smartshare://pair"),
                         onClick = {
-                            statusText = SmartShareCoreBridge.pairWithUri(pairingInput)
+                            val target = pairingInput
+                            statusText = "Pairing..."
+                            scope.launch {
+                                statusText = withContext(Dispatchers.IO) {
+                                    SmartShareCoreBridge.pairWithUri(target)
+                                }
+                            }
                         },
                     ) {
                         Text("Pair with Linux PC")

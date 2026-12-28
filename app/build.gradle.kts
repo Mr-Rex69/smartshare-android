@@ -16,7 +16,8 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Physical Android phones are arm64-v8a; skipping x86_64 cuts NDK build time & APK size in half.
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
