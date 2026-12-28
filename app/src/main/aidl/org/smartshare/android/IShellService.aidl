@@ -1,5 +1,6 @@
 package org.smartshare.android;
 
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 
 interface IShellService {
@@ -10,4 +11,7 @@ interface IShellService {
     void stopScrcpyServer() = 4;
     boolean grantAppOp(String packageName, String op) = 5;
     boolean readContentUri(String uriString, in ParcelFileDescriptor destFd) = 6;
+    Bundle readPrimaryClip() = 7;
+    boolean dispatchMediaKey(String keyName) = 8;
+    void grantBackgroundCapabilities(String packageName) = 9;
 }

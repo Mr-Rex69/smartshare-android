@@ -6,8 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -30,7 +28,6 @@ import uniffi.smartshare_core.FfiMediaAction
 import uniffi.smartshare_core.FfiNodeEvent
 import uniffi.smartshare_core.FfiPairedDevice
 import uniffi.smartshare_core.SmartShareHandle
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -86,10 +83,9 @@ object SmartShareCoreBridge {
                     )
                 }
                 startEventPump(appContext, h)
-                if (!Settings.canDrawOverlays(appContext) && ClipboardBridge.isShizukuAvailable()) {
-                    if (ShizukuStreamer.ensureOverlayGranted(appContext)) {
-                        DropOverlayController.refresh(appContext)
-                    }
+                if (ClipboardBridge.isShizukuAvailable()) {
+                    ShizukuStreamer.grantBackgroundCapabilities(appContext)
+                    DropOverlayController.refresh(appContext)
                 }
                 Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
             } catch (e: Throwable) {
@@ -100,6 +96,7 @@ object SmartShareCoreBridge {
 
     fun stop() {
         running = false
+        ClipboardBridge.stopWatcher()
         ioExecutor.execute {
             activeRingtone?.stop()
             activeRingtone = null
@@ -153,6 +150,11 @@ object SmartShareCoreBridge {
             }
             is FfiNodeEvent.MediaControlReceived -> {
                 dispatchMedia(context, ev.action)
+            }
+            is FfiNodeEvent.NotificationActionReceived -> {
+                if (ev.dismiss) {
+                    SmartShareNotificationListener.dismissFromRemote(ev.id)
+                }
             }
             is FfiNodeEvent.RingRequested -> {
                 handleRing(context, ev.active)
@@ -296,6 +298,19 @@ object SmartShareCoreBridge {
         }
     }
 
+    fun sendNotificationDismissed(id: String) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendNotificationAction(dev.deviceId, id, true, null)
+                }
+            } catch (e: Throwable) {
+                Log.d(TAG, "Notification dismiss sync failed: ${e.message}")
+            }
+        }
+    }
+
     fun sendMediaControl(action: FfiMediaAction) {
         val h = handle ?: return
         ioExecutor.execute {
@@ -368,21 +383,12 @@ object SmartShareCoreBridge {
                 if (uris.isNotEmpty()) {
                     val staged = stageUrisToCache(appContext, uris)
                     if (staged.isNotEmpty()) {
-                        val firstFile = staged.first()
-                        val mime = appContext.contentResolver.getType(uris.first()).orEmpty()
-                        if (mime.startsWith("image/") || firstFile.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp")) {
-                            fileToPngBytes(firstFile)?.let { png ->
-                                for (dev in h.pairedDevices()) {
-                                    try { h.sendClipboardImage(dev.deviceId, "image/png", png) } catch (_: Throwable) {}
-                                }
-                            }
-                        }
                         val paths = staged.map { it.absolutePath }
                         for (dev in h.pairedDevices()) {
                             h.sendPaths(dev.deviceId, paths)
                         }
                         staged.forEach { it.delete() }
-                        summary = "Sent ${paths.size} dropped item(s) to PC"
+                        summary = "Sent ${paths.size} dropped item(s) to PC (auto-copied)"
                     } else if (!fallbackText.isNullOrBlank()) {
                         for (dev in h.pairedDevices()) {
                             h.sendClipboardText(dev.deviceId, fallbackText)
@@ -406,20 +412,21 @@ object SmartShareCoreBridge {
         }
     }
 
-    private fun fileToPngBytes(file: File): ByteArray? = try {
-        if (!file.exists() || file.length() > 20 * 1024 * 1024L) null
-        else BitmapFactory.decodeFile(file.absolutePath)?.let { bmp ->
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
-            bmp.recycle()
-            baos.toByteArray()
-        }
-    } catch (_: Throwable) {
-        null
-    }
-
     private fun dispatchMedia(context: Context, action: FfiMediaAction) {
-        val am = context.getSystemService(AudioManager::class.java) ?: return
+        val am = context.getSystemService(AudioManager::class.java)
+        val shellCmd = when (action) {
+            FfiMediaAction.PLAY_PAUSE -> "play-pause"
+            FfiMediaAction.NEXT -> "next"
+            FfiMediaAction.PREVIOUS -> "previous"
+            FfiMediaAction.STOP -> "stop"
+            else -> null
+        }
+        if (shellCmd != null && ClipboardBridge.isShizukuAvailable()) {
+            if (ShizukuStreamer.dispatchMediaViaShell(context, shellCmd)) {
+                return
+            }
+        }
+        am ?: return
         when (action) {
             FfiMediaAction.PLAY_PAUSE -> sendKey(am, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
             FfiMediaAction.NEXT -> sendKey(am, KeyEvent.KEYCODE_MEDIA_NEXT)

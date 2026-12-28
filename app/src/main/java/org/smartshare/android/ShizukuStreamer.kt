@@ -1,11 +1,13 @@
 package org.smartshare.android
 
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Bundle
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -228,6 +230,73 @@ class ShizukuShellService : IShellService.Stub() {
             false
         }
     }
+
+    @Volatile
+    private var clipboardProxy: Any? = null
+
+    @Volatile
+    private var getPrimaryClipMethod: java.lang.reflect.Method? = null
+
+    override fun readPrimaryClip(): Bundle? {
+        return try {
+            if (clipboardProxy == null || getPrimaryClipMethod == null) {
+                val sm = Class.forName("android.os.ServiceManager")
+                val binder = sm.getMethod("getService", String::class.java).invoke(null, "clipboard") as? IBinder
+                    ?: return null
+                val stub = Class.forName("android.content.IClipboard\$Stub")
+                val proxy = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return null
+                val method = proxy.javaClass.methods.firstOrNull { it.name == "getPrimaryClip" } ?: return null
+                clipboardProxy = proxy
+                getPrimaryClipMethod = method
+            }
+            val proxy = clipboardProxy ?: return null
+            val method = getPrimaryClipMethod ?: return null
+            val args = method.parameterTypes.mapIndexed { idx, cls ->
+                when {
+                    cls == String::class.java && idx == 0 -> "com.android.shell"
+                    cls == String::class.java -> null
+                    cls == Int::class.javaPrimitiveType || cls == Integer::class.java -> 0
+                    else -> null
+                }
+            }.toTypedArray()
+            val clip = method.invoke(proxy, *args) as? ClipData ?: return null
+            if (clip.itemCount == 0) return null
+            val item = clip.getItemAt(0)
+            val bundle = Bundle()
+            bundle.putLong("timestamp", clip.description.timestamp)
+            if (clip.description.mimeTypeCount > 0) {
+                bundle.putString("mime", clip.description.getMimeType(0))
+            }
+            item.uri?.let { bundle.putString("uri", it.toString()) }
+            item.text?.toString()?.let { bundle.putString("text", it) }
+            bundle
+        } catch (_: Throwable) {
+            clipboardProxy = null
+            getPrimaryClipMethod = null
+            null
+        }
+    }
+
+    override fun dispatchMediaKey(keyName: String): Boolean {
+        return try {
+            val allowed = setOf("play", "pause", "play-pause", "next", "previous", "stop", "mute")
+            if (keyName !in allowed) return false
+            val p = ProcessBuilder("cmd", "media_session", "dispatch", keyName)
+                .redirectErrorStream(true)
+                .start()
+            p.inputStream.bufferedReader().readText()
+            p.waitFor() == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun grantBackgroundCapabilities(packageName: String) {
+        try {
+            runShell("cmd", "appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow")
+            runShell("dumpsys", "deviceidle", "whitelist", "+$packageName")
+        } catch (_: Throwable) {}
+    }
 }
 
 object ShizukuStreamer {
@@ -274,7 +343,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(6)
+            .version(7)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService
@@ -309,7 +378,31 @@ object ShizukuStreamer {
 
     fun ensureOverlayGranted(context: Context): Boolean {
         return try {
-            ensureBoundSync(context)?.grantAppOp(context.packageName, "SYSTEM_ALERT_WINDOW") == true
+            val shell = ensureBoundSync(context) ?: return false
+            shell.grantBackgroundCapabilities(context.packageName)
+            shell.grantAppOp(context.packageName, "SYSTEM_ALERT_WINDOW")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun grantBackgroundCapabilities(context: Context) {
+        try {
+            ensureBoundSync(context)?.grantBackgroundCapabilities(context.packageName)
+        } catch (_: Throwable) {}
+    }
+
+    fun readPrimaryClipViaShell(context: Context): Bundle? {
+        return try {
+            ensureBoundSync(context)?.readPrimaryClip()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun dispatchMediaViaShell(context: Context, keyName: String): Boolean {
+        return try {
+            ensureBoundSync(context)?.dispatchMediaKey(keyName) == true
         } catch (_: Throwable) {
             false
         }
