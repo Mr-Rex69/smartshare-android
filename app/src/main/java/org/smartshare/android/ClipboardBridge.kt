@@ -19,6 +19,10 @@ import java.security.MessageDigest
 object ClipboardBridge {
     @Volatile
     private var lastRemoteSha256: String? = null
+    @Volatile
+    private var lastLocalUri: String? = null
+    @Volatile
+    private var lastLocalUriTimeMs: Long = 0L
     private var listenerRegistered = false
 
     fun sha256Bytes(bytes: ByteArray): String {
@@ -56,6 +60,7 @@ object ClipboardBridge {
         context: Context,
         onTextChanged: (String) -> Unit,
         onImageChanged: (String, ByteArray) -> Unit,
+        onFileUriCopied: (Uri) -> Unit = {},
     ) {
         if (listenerRegistered) return
         val mgr = context.getSystemService(ClipboardManager::class.java) ?: return
@@ -64,7 +69,7 @@ object ClipboardBridge {
             if (clip.itemCount == 0) return@addPrimaryClipChangedListener
             val item = clip.getItemAt(0)
 
-            // Prefer image URI if user copied a picture inside Chrome/Gallery/Nuvio/etc.
+            // Prefer image/file URI if user copied a picture or file (e.g. Chrome/Gallery/My Files).
             val uri: Uri? = item.uri
             if (uri != null) {
                 val mime = context.contentResolver.getType(uri).orEmpty()
@@ -75,6 +80,15 @@ object ClipboardBridge {
                         if (hash == lastRemoteSha256) return@addPrimaryClipChangedListener
                         lastRemoteSha256 = hash
                         onImageChanged("image/png", pngBytes)
+                        return@addPrimaryClipChangedListener
+                    }
+                } else {
+                    val now = System.currentTimeMillis()
+                    val uriKey = uri.toString()
+                    if (uriKey != lastLocalUri || (now - lastLocalUriTimeMs) > 2500L) {
+                        lastLocalUri = uriKey
+                        lastLocalUriTimeMs = now
+                        onFileUriCopied(uri)
                         return@addPrimaryClipChangedListener
                     }
                 }

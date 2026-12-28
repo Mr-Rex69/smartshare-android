@@ -82,6 +82,7 @@ object SmartShareCoreBridge {
                         appContext,
                         onTextChanged = { text -> sendClipboardText(text) },
                         onImageChanged = { mime, bytes -> sendClipboardImage(mime, bytes) },
+                        onFileUriCopied = { uri -> sendUris(appContext, listOf(uri)) },
                     )
                 }
                 startEventPump(appContext, h)

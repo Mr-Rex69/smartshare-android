@@ -168,8 +168,8 @@ object DropOverlayController {
         }
 
         val params = WindowManager.LayoutParams(
-            dp(4),
-            dp(96),
+            dp(6),
+            dp(104),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -184,6 +184,7 @@ object DropOverlayController {
         root.setOnDragListener { _, event ->
             when (event.action) {
                 DragEvent.ACTION_DRAG_STARTED -> {
+                    Log.i(TAG, "ACTION_DRAG_STARTED on displayId=$displayId")
                     expandSlot(slot, density)
                     true
                 }
@@ -203,6 +204,7 @@ object DropOverlayController {
                 }
 
                 DragEvent.ACTION_DROP -> {
+                    Log.i(TAG, "ACTION_DROP on displayId=$displayId")
                     handleDrop(ctx, event)
                     true
                 }
@@ -234,8 +236,8 @@ object DropOverlayController {
 
     private fun collapseSlot(slot: OverlaySlot, density: Float) {
         fun dp(v: Int): Int = (v * density).toInt().coerceAtLeast(1)
-        slot.params.width = dp(4)
-        slot.params.height = dp(96)
+        slot.params.width = dp(6)
+        slot.params.height = dp(104)
         slot.root.alpha = 0.06f
         slot.pill.text = ""
         try {

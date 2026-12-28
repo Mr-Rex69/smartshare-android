@@ -1,11 +1,17 @@
 package org.smartshare.android
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.MotionEvent
+import android.view.View
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -18,10 +24,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.smartshare_core.FfiMediaAction
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -215,6 +224,71 @@ private fun SmartShareApp(
                             Text("Push Clipboard")
                         }
                     }
+
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        factory = { ctx ->
+                            TextView(ctx).apply {
+                                text = "Hold & drag this chip to right edge → PC (Test Drop)"
+                                textAlignment = View.TEXT_ALIGNMENT_CENTER
+                                gravity = android.view.Gravity.CENTER
+                                setBackgroundColor(AndroidColor.parseColor("#E3ECFF"))
+                                setTextColor(AndroidColor.parseColor("#1D4ED8"))
+                                var downX = 0f
+                                var downY = 0f
+                                var dragged = false
+                                val startDrag = { view: View ->
+                                    if (!dragged) {
+                                        dragged = true
+                                        val dir = File(ctx.cacheDir, "drag").apply { mkdirs() }
+                                        val sample = File(dir, "smartshare-drop-sample.png")
+                                        if (!sample.exists()) {
+                                            val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+                                            bmp.eraseColor(AndroidColor.parseColor("#2563EB"))
+                                            sample.outputStream().use { out ->
+                                                bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                                            }
+                                            bmp.recycle()
+                                        }
+                                        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", sample)
+                                        val clip = ClipData.newUri(ctx.contentResolver, "SmartShare Sample", uri)
+                                        view.startDragAndDrop(
+                                            clip,
+                                            View.DragShadowBuilder(view),
+                                            null,
+                                            View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ,
+                                        )
+                                    }
+                                }
+                                setOnLongClickListener { v -> startDrag(v); true }
+                                setOnTouchListener { v, ev ->
+                                    when (ev.actionMasked) {
+                                        MotionEvent.ACTION_DOWN -> {
+                                            downX = ev.x
+                                            downY = ev.y
+                                            dragged = false
+                                            false
+                                        }
+                                        MotionEvent.ACTION_MOVE -> {
+                                            val dx = ev.x - downX
+                                            val dy = ev.y - downY
+                                            if (dx * dx + dy * dy > 256f) {
+                                                startDrag(v)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                            dragged = false
+                                            false
+                                        }
+                                        else -> false
+                                    }
+                                }
+                            }
+                        },
+                    )
 
                     OutlinedTextField(
                         value = handoffInput,
