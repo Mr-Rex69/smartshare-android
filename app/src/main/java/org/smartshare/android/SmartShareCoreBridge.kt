@@ -157,6 +157,22 @@ object SmartShareCoreBridge {
             is FfiNodeEvent.AppStreamStopped -> {
                 ShizukuStreamer.stopAppStream()
             }
+            is FfiNodeEvent.LaunchScrcpyRequested -> {
+                ShizukuStreamer.launchScrcpyRawArgs(context, ev.args)
+            }
+            is FfiNodeEvent.StopScrcpyRequested -> {
+                ShizukuStreamer.stopAppStream()
+            }
+            is FfiNodeEvent.SocketTunnelRequested -> {
+                handle?.let { h ->
+                    ShizukuStreamer.bridgeTunnel(
+                        context = context,
+                        handle = h,
+                        tunnelId = ev.tunnelId,
+                        socketName = ev.socketName,
+                    )
+                }
+            }
             is FfiNodeEvent.Error -> {
                 onStatusEvent?.invoke("Error: ${ev.message}")
             }
