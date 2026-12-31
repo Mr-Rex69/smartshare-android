@@ -295,6 +295,8 @@ class ShizukuShellService : IShellService.Stub() {
         try {
             runShell("cmd", "appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow")
             runShell("dumpsys", "deviceidle", "whitelist", "+$packageName")
+            runShell("pm", "grant", packageName, "android.permission.ANSWER_PHONE_CALLS")
+            runShell("pm", "grant", packageName, "android.permission.READ_PHONE_STATE")
         } catch (_: Throwable) {}
     }
 
@@ -417,16 +419,18 @@ class ShizukuShellService : IShellService.Stub() {
         return try {
             when (action) {
                 "answer" -> {
-                    runShell("input", "keyevent", "KEYCODE_HEADSETHOOK")
+                    val out = runShell("input", "keyevent", "KEYCODE_CALL")
+                    Log.i("ShizukuShellService", "performCallAction(answer) KEYCODE_CALL: $out")
                     true
                 }
                 "decline", "end" -> {
-                    runShell("input", "keyevent", "KEYCODE_ENDCALL")
+                    val out = runShell("input", "keyevent", "KEYCODE_ENDCALL")
+                    Log.i("ShizukuShellService", "performCallAction($action) KEYCODE_ENDCALL: $out")
                     true
                 }
                 "mute" -> {
-                    runShell("input", "keyevent", "KEYCODE_MUTE")
-                    true
+                    // Speaker mute keyevent does not mute call microphone; handled via AudioManager.
+                    false
                 }
                 "dial" -> {
                     val clean = number.filter { it.isDigit() || it in "+*#" }
@@ -492,7 +496,7 @@ object ShizukuStreamer {
             .daemon(false)
             .processNameSuffix("shell")
             .debuggable(false)
-            .version(8)
+            .version(9)
         Shizuku.bindUserService(args, connection)
         latch.await(3, TimeUnit.SECONDS)
         return boundService

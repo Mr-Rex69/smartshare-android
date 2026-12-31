@@ -1,5 +1,6 @@
 package org.smartshare.android
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.MediaScannerConnection
 import android.media.Ringtone
@@ -24,9 +26,11 @@ import android.os.Vibrator
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.util.Log
 import android.view.KeyEvent
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -106,6 +110,16 @@ object SmartShareCoreBridge {
     private var batteryAppContext: Context? = null
     private var lastBatteryLevel = -1
     private var lastBatteryCharging = false
+    private var lastAppsRefreshMs = 0L
+    private val batteryHeartbeat = object : Runnable {
+        override fun run() {
+            if (!running || handle == null) return
+            if (lastBatteryLevel >= 0) {
+                sendBatteryStatus(lastBatteryLevel, lastBatteryCharging)
+            }
+            mainHandler.postDelayed(this, 120_000L)
+        }
+    }
 
     @Volatile
     var onStatusEvent: ((String) -> Unit)? = null
@@ -240,9 +254,12 @@ object SmartShareCoreBridge {
         batteryReceiver = receiver
         val sticky = appCtx.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         sticky?.let { receiver.onReceive(appCtx, it) }
+        mainHandler.removeCallbacks(batteryHeartbeat)
+        mainHandler.postDelayed(batteryHeartbeat, 120_000L)
     }
 
     private fun unregisterBatteryMonitor() {
+        mainHandler.removeCallbacks(batteryHeartbeat)
         val r = batteryReceiver ?: return
         try {
             batteryAppContext?.unregisterReceiver(r)
@@ -422,6 +439,9 @@ object SmartShareCoreBridge {
                 }
             }
             is FfiNodeEvent.RecentAppsRequested -> {
+                if (lastBatteryLevel >= 0) {
+                    sendBatteryStatus(lastBatteryLevel, lastBatteryCharging)
+                }
                 ioExecutor.execute {
                     val raw = if (ClipboardBridge.isShizukuAvailable()) {
                         ShizukuStreamer.getRecentAppsViaShell(context)
@@ -474,6 +494,13 @@ object SmartShareCoreBridge {
                     onStatusEvent?.invoke(
                         if (ok) "Opened ${ev.packageName}" else "Start Shizuku to switch apps remotely",
                     )
+                }
+            }
+            is FfiNodeEvent.AppListRequested -> {
+                val now = System.currentTimeMillis()
+                if (now - lastAppsRefreshMs >= 5000L) {
+                    lastAppsRefreshMs = now
+                    ioExecutor.execute { refreshLocalApps(context) }
                 }
             }
             is FfiNodeEvent.CallActionReceived -> {
@@ -696,6 +723,7 @@ object SmartShareCoreBridge {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun handleIncomingCallAction(
         context: Context,
         action: FfiCallActionKind,
@@ -708,10 +736,51 @@ object SmartShareCoreBridge {
             FfiCallActionKind.MUTE -> "mute"
             FfiCallActionKind.DIAL -> "dial"
         }
+        Log.i("SmartShareCall", "handleIncomingCallAction($name)")
+
         if (name != "dial" && SmartShareNotificationListener.invokeCallAction(name)) {
             onStatusEvent?.invoke("Call action: $name")
             return
         }
+
+        if (name == "mute") {
+            val am = context.getSystemService(AudioManager::class.java)
+            if (am != null) {
+                val nextMuted = !am.isMicrophoneMute
+                am.isMicrophoneMute = nextMuted
+                Log.i("SmartShareCall", "AudioManager.isMicrophoneMute -> $nextMuted")
+                onStatusEvent?.invoke(if (nextMuted) "Call muted" else "Call unmuted")
+                return
+            }
+        }
+
+        val hasAnswerPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasAnswerPerm && (name == "answer" || name == "decline" || name == "end")) {
+            val tm = context.getSystemService(TelecomManager::class.java)
+            if (tm != null) {
+                try {
+                    val ok = if (name == "answer") {
+                        tm.acceptRingingCall()
+                        true
+                    } else {
+                        tm.endCall()
+                    }
+                    Log.i("SmartShareCall", "TelecomManager($name) -> $ok")
+                    if (ok) {
+                        onStatusEvent?.invoke("Call action: $name")
+                        return
+                    }
+                } catch (e: Throwable) {
+                    Log.w("SmartShareCall", "TelecomManager($name) failed", e)
+                }
+            }
+        } else if (name == "answer" || name == "decline" || name == "end") {
+            Log.w("SmartShareCall", "ANSWER_PHONE_CALLS not granted; falling back to Shizuku")
+        }
+
         if (ClipboardBridge.isShizukuAvailable() &&
             ShizukuStreamer.performCallActionViaShell(context, name, number)
         ) {

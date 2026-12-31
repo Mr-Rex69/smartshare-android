@@ -1,9 +1,13 @@
 package org.smartshare.android
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
+import android.app.Person
+import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import uniffi.smartshare_core.FfiCallState
 import java.lang.ref.WeakReference
 import java.util.Collections
@@ -95,13 +99,36 @@ class SmartShareNotificationListener : NotificationListenerService() {
 
     private fun isCallNotification(sbn: StatusBarNotification, notif: Notification): Boolean {
         if (notif.category == Notification.CATEGORY_CALL) return true
+        val template = notif.extras?.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        if (template == Notification.CallStyle::class.java.name) return true
         return sbn.packageName in CALL_PACKAGES &&
             notif.actions?.any { a ->
                 val label = a.title?.toString()?.lowercase().orEmpty()
-                label.contains("answer") || label.contains("decline") ||
-                    label.contains("hang up") || label.contains("end call") ||
-                    label.contains("reject")
+                label.contains("answer") || label.contains("accept") ||
+                    label.contains("decline") || label.contains("hang up") ||
+                    label.contains("end call") || label.contains("reject")
             } == true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractPendingIntent(notif: Notification, key: String): PendingIntent? {
+        val extras = notif.extras ?: return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(key, PendingIntent::class.java)
+        } else {
+            extras.getParcelable(key) as? PendingIntent
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCallerPersonName(notif: Notification): String? {
+        val extras = notif.extras ?: return null
+        val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)
+        } else {
+            extras.getParcelable(Notification.EXTRA_CALL_PERSON) as? Person
+        }
+        return person?.name?.toString()?.takeIf { it.isNotBlank() }
     }
 
     private fun handleCallNotification(
@@ -110,29 +137,35 @@ class SmartShareNotificationListener : NotificationListenerService() {
         title: String,
         body: String,
     ) {
-        var answerPi: PendingIntent? = null
-        var declinePi: PendingIntent? = null
-        var endPi: PendingIntent? = null
+        // Android 12+ CallStyle notifications store PendingIntents in extras rather than always in actions.
+        var answerPi: PendingIntent? = extractPendingIntent(notif, "android.answerIntent")
+        var declinePi: PendingIntent? = extractPendingIntent(notif, "android.declineIntent")
+        var endPi: PendingIntent? = extractPendingIntent(notif, "android.hangUpIntent")
         var mutePi: PendingIntent? = null
 
         for (action in notif.actions.orEmpty()) {
             val label = action.title?.toString()?.lowercase().orEmpty()
             val pi = action.actionIntent ?: continue
             when {
-                label.contains("answer") || label.contains("accept") -> answerPi = pi
-                label.contains("decline") || label.contains("reject") -> declinePi = pi
-                label.contains("hang up") || label.contains("end") || label.contains("disconnect") -> endPi = pi
-                label.contains("mute") -> mutePi = pi
+                answerPi == null && (label.contains("answer") || label.contains("accept") || label.contains("pick up")) -> answerPi = pi
+                declinePi == null && (label.contains("decline") || label.contains("reject") || label.contains("ignore")) -> declinePi = pi
+                endPi == null && (label.contains("hang up") || label.contains("end") || label.contains("disconnect")) -> endPi = pi
+                mutePi == null && label.contains("mute") -> mutePi = pi
             }
         }
 
-        val state = if (answerPi != null || declinePi != null) {
+        val callType = notif.extras?.getInt("android.callType", 0) ?: 0
+        val state = if (answerPi != null || declinePi != null || callType == Notification.CallStyle.CALL_TYPE_INCOMING) {
             FfiCallState.RINGING
         } else {
             FfiCallState.ACTIVE
         }
-        val callerName = title.ifBlank { "Incoming call" }
+        val callerName = title.ifBlank { extractCallerPersonName(notif) ?: "Incoming call" }
         val callerNumber = body.ifBlank { "" }
+        Log.i(
+            "SmartShareCall",
+            "call notif pkg=${sbn.packageName} state=$state callType=$callType answer=${answerPi != null} decline=${declinePi != null} end=${endPi != null} mute=${mutePi != null} actions=${notif.actions?.map { it.title?.toString() }}",
+        )
         val info = ActiveCallInfo(
             callerName = callerName,
             callerNumber = callerNumber,
@@ -183,18 +216,35 @@ class SmartShareNotificationListener : NotificationListenerService() {
         }
 
         fun invokeCallAction(action: String): Boolean {
-            val info = activeCalls.values.firstOrNull() ?: return false
+            val info = activeCalls.values.firstOrNull() ?: run {
+                Log.w("SmartShareCall", "invokeCallAction($action): no active call notification")
+                return false
+            }
             val pi = when (action) {
                 "answer" -> info.answerPi
                 "decline" -> info.declinePi ?: info.endPi
                 "end" -> info.endPi ?: info.declinePi
                 "mute" -> info.mutePi
                 else -> null
-            } ?: return false
+            } ?: run {
+                Log.w("SmartShareCall", "invokeCallAction($action): PendingIntent missing")
+                return false
+            }
             return try {
-                pi.send()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val opts = ActivityOptions.makeBasic()
+                        .setPendingIntentBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                        )
+                        .toBundle()
+                    pi.send(null, 0, null, null, null, null, opts)
+                } else {
+                    pi.send()
+                }
+                Log.i("SmartShareCall", "invokeCallAction($action): PendingIntent sent")
                 true
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w("SmartShareCall", "invokeCallAction($action) failed", e)
                 false
             }
         }
