@@ -1,8 +1,10 @@
 package org.smartshare.android
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.net.Uri
@@ -16,14 +18,15 @@ import android.view.DragAndDropPermissions
 import android.view.DragEvent
 import android.view.Gravity
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Lightweight edge drop-zone overlay attached to Android displays (including streamed
- * virtual displays). Stays collapsed as a 4dp edge tab when idle, expands automatically
- * on system `ACTION_DRAG_STARTED`, and streams dropped images/files/text straight to Linux PC.
+ * Edge drop-zone overlay attached to Android displays (including streamed virtual displays).
+ * Collapses to a subtle 5dp pill handle when idle, smoothly expands on system drag, shows
+ * live state transitions (Drag here -> Release -> Sending -> Sent), and streams items to PC.
  */
 object DropOverlayController {
     private const val TAG = "DropOverlayController"
@@ -36,6 +39,7 @@ object DropOverlayController {
         val pill: TextView,
         val params: WindowManager.LayoutParams,
         val bg: GradientDrawable,
+        var animator: ValueAnimator? = null,
     )
 
     private val slots = mutableMapOf<Int, OverlaySlot>()
@@ -85,6 +89,7 @@ object DropOverlayController {
                 started = false
             }
             for (slot in slots.values.toList()) {
+                slot.animator?.cancel()
                 try {
                     slot.wm.removeViewImmediate(slot.root)
                 } catch (_: Throwable) {}
@@ -110,7 +115,6 @@ object DropOverlayController {
         val ctx = appContext ?: return
         if (!Settings.canDrawOverlays(ctx)) return
         if (slots.containsKey(display.displayId)) return
-        // Skip private virtual displays owned by other packages.
         if ((display.flags and Display.FLAG_PRIVATE) != 0) return
 
         try {
@@ -131,6 +135,7 @@ object DropOverlayController {
 
     private fun detachDisplay(displayId: Int) {
         val slot = slots.remove(displayId) ?: return
+        slot.animator?.cancel()
         try {
             slot.wm.removeViewImmediate(slot.root)
         } catch (_: Throwable) {}
@@ -142,22 +147,29 @@ object DropOverlayController {
 
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(18).toFloat()
-            setColor(Color.parseColor("#E61A202C"))
-            setStroke(dp(2), Color.parseColor("#60A5FA"))
+            cornerRadii = floatArrayOf(
+                dp(22).toFloat(), dp(22).toFloat(),
+                dp(4).toFloat(), dp(4).toFloat(),
+                dp(4).toFloat(), dp(4).toFloat(),
+                dp(22).toFloat(), dp(22).toFloat(),
+            )
+            setColor(Color.parseColor("#E60F172A"))
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
         }
 
         val pill = TextView(ctx).apply {
             text = ""
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             background = bg
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setLineSpacing(dp(3).toFloat(), 1.0f)
         }
 
         val root = FrameLayout(ctx).apply {
-            alpha = 0.06f
+            alpha = 0.14f
             addView(
                 pill,
                 FrameLayout.LayoutParams(
@@ -168,8 +180,8 @@ object DropOverlayController {
         }
 
         val params = WindowManager.LayoutParams(
-            dp(6),
-            dp(104),
+            dp(5),
+            dp(96),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -185,32 +197,34 @@ object DropOverlayController {
             when (event.action) {
                 DragEvent.ACTION_DRAG_STARTED -> {
                     Log.i(TAG, "ACTION_DRAG_STARTED on displayId=$displayId")
-                    expandSlot(slot, density)
+                    styleIdleDrag(slot, density)
+                    animateSize(slot, dp(136), dp(228), 0.96f)
                     true
                 }
 
                 DragEvent.ACTION_DRAG_ENTERED -> {
-                    bg.setColor(Color.parseColor("#F02563EB"))
-                    bg.setStroke(dp(2), Color.WHITE)
-                    pill.text = "Release to\nSend to PC"
+                    styleHoverDrag(slot, density)
                     true
                 }
 
                 DragEvent.ACTION_DRAG_EXITED -> {
-                    bg.setColor(Color.parseColor("#E61A202C"))
-                    bg.setStroke(dp(2), Color.parseColor("#60A5FA"))
-                    pill.text = "Drop here\n→ PC"
+                    styleIdleDrag(slot, density)
                     true
                 }
 
                 DragEvent.ACTION_DROP -> {
                     Log.i(TAG, "ACTION_DROP on displayId=$displayId")
-                    handleDrop(ctx, event)
+                    styleSending(slot, density)
+                    handleDrop(ctx, slot, density, event)
                     true
                 }
 
                 DragEvent.ACTION_DRAG_ENDED -> {
-                    collapseSlot(slot, density)
+                    if (!slot.pill.text.toString().startsWith("Sending") &&
+                        !slot.pill.text.toString().startsWith("Sent")
+                    ) {
+                        collapseSlot(slot, density)
+                    }
                     true
                 }
 
@@ -221,32 +235,69 @@ object DropOverlayController {
         return slot
     }
 
-    private fun expandSlot(slot: OverlaySlot, density: Float) {
-        fun dp(v: Int): Int = (v * density).toInt().coerceAtLeast(1)
-        slot.params.width = dp(128)
-        slot.params.height = dp(220)
-        slot.root.alpha = 0.94f
-        slot.bg.setColor(Color.parseColor("#E61A202C"))
-        slot.bg.setStroke(dp(2), Color.parseColor("#60A5FA"))
-        slot.pill.text = "Drop here\n→ PC"
-        try {
-            slot.wm.updateViewLayout(slot.root, slot.params)
-        } catch (_: Throwable) {}
+    private fun styleIdleDrag(slot: OverlaySlot, density: Float) {
+        val stroke = (2 * density).toInt().coerceAtLeast(1)
+        slot.bg.setColor(Color.parseColor("#E80F172A"))
+        slot.bg.setStroke(stroke, Color.parseColor("#38BDF8"))
+        slot.pill.text = "↗\n\nSend to PC\nDrop here"
+    }
+
+    private fun styleHoverDrag(slot: OverlaySlot, density: Float) {
+        val stroke = (2 * density).toInt().coerceAtLeast(1)
+        slot.bg.setColor(Color.parseColor("#F52563EB"))
+        slot.bg.setStroke(stroke, Color.WHITE)
+        slot.pill.text = "✓\n\nRelease to\nSend to PC"
+    }
+
+    private fun styleSending(slot: OverlaySlot, density: Float) {
+        val stroke = (2 * density).toInt().coerceAtLeast(1)
+        slot.bg.setColor(Color.parseColor("#F51E293B"))
+        slot.bg.setStroke(stroke, Color.parseColor("#38BDF8"))
+        slot.pill.text = "↑\n\nSending…"
+    }
+
+    private fun styleDone(slot: OverlaySlot, ok: Boolean, density: Float) {
+        val stroke = (2 * density).toInt().coerceAtLeast(1)
+        slot.bg.setColor(Color.parseColor(if (ok) "#F510B981" else "#F5EF4444"))
+        slot.bg.setStroke(stroke, Color.WHITE)
+        slot.pill.text = if (ok) "✓\n\nSent to PC" else "!\n\nFailed"
+    }
+
+    private fun animateSize(slot: OverlaySlot, targetW: Int, targetH: Int, targetAlpha: Float) {
+        slot.animator?.cancel()
+        val startW = slot.params.width
+        val startH = slot.params.height
+        val startA = slot.root.alpha
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 160L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { va ->
+                val f = va.animatedValue as Float
+                slot.params.width = (startW + (targetW - startW) * f).toInt().coerceAtLeast(1)
+                slot.params.height = (startH + (targetH - startH) * f).toInt().coerceAtLeast(1)
+                slot.root.alpha = startA + (targetAlpha - startA) * f
+                try {
+                    slot.wm.updateViewLayout(slot.root, slot.params)
+                } catch (_: Throwable) {}
+            }
+        }
+        slot.animator = anim
+        anim.start()
     }
 
     private fun collapseSlot(slot: OverlaySlot, density: Float) {
         fun dp(v: Int): Int = (v * density).toInt().coerceAtLeast(1)
-        slot.params.width = dp(6)
-        slot.params.height = dp(104)
-        slot.root.alpha = 0.06f
         slot.pill.text = ""
-        try {
-            slot.wm.updateViewLayout(slot.root, slot.params)
-        } catch (_: Throwable) {}
+        slot.bg.setColor(Color.parseColor("#E60F172A"))
+        slot.bg.setStroke(dp(2), Color.parseColor("#38BDF8"))
+        animateSize(slot, dp(5), dp(96), 0.14f)
     }
 
-    private fun handleDrop(ctx: Context, event: DragEvent) {
-        val clip = event.clipData ?: return
+    private fun handleDrop(ctx: Context, slot: OverlaySlot, density: Float, event: DragEvent) {
+        val clip = event.clipData ?: run {
+            collapseSlot(slot, density)
+            return
+        }
         val perms = obtainTransientPermissions(event)
 
         val uris = mutableListOf<Uri>()
@@ -266,8 +317,11 @@ object DropOverlayController {
             fallbackText = textItem,
         ) { summary ->
             releasePermissions(perms)
+            val ok = summary.startsWith("Sent")
             mainHandler.post {
+                styleDone(slot, ok, density)
                 Toast.makeText(ctx.applicationContext, summary, Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({ collapseSlot(slot, density) }, 1100L)
             }
         }
     }

@@ -4,14 +4,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.MediaScannerConnection
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -25,6 +28,10 @@ import android.util.Log
 import android.view.KeyEvent
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import uniffi.smartshare_core.FfiAppEntry
 import uniffi.smartshare_core.FfiCallActionKind
 import uniffi.smartshare_core.FfiCallState
@@ -34,9 +41,48 @@ import uniffi.smartshare_core.FfiMediaAction
 import uniffi.smartshare_core.FfiNodeEvent
 import uniffi.smartshare_core.FfiPairedDevice
 import uniffi.smartshare_core.FfiRecentAppEntry
+import uniffi.smartshare_core.FfiTransferDirection
 import uniffi.smartshare_core.SmartShareHandle
 import java.io.File
 import java.util.concurrent.Executors
+
+data class TransferItemState(
+    val transferId: String,
+    val fileIndex: Long,
+    val relativePath: String,
+    val bytesDone: Long,
+    val totalBytes: Long,
+    val isSending: Boolean,
+    val completed: Boolean = false,
+)
+
+data class PendingPairPrompt(
+    val deviceId: String,
+    val name: String,
+    val os: String,
+    val sasCode: String,
+)
+
+data class PendingTransferPrompt(
+    val transferId: String,
+    val fromDeviceId: String,
+    val fromName: String,
+    val fileCount: Long,
+    val totalBytes: Long,
+)
+
+data class SmartShareUiState(
+    val running: Boolean = false,
+    val deviceId: String = "",
+    val pairingMode: Boolean = false,
+    val statusMessage: String = "Ready — start daemon and pair with your Linux PC.",
+    val pairedDevices: List<FfiPairedDevice> = emptyList(),
+    val discoveredPeers: List<FfiDiscoveredPeer> = emptyList(),
+    val activeTransfers: List<TransferItemState> = emptyList(),
+    val pendingPair: PendingPairPrompt? = null,
+    val pendingTransfer: PendingTransferPrompt? = null,
+    val shizukuReady: Boolean = false,
+)
 
 /**
  * Kotlin wrapper around UniFFI-generated `SmartShareHandle` from `../smartshare-core`.
@@ -56,9 +102,29 @@ object SmartShareCoreBridge {
     @Volatile
     private var running = false
     private var activeRingtone: Ringtone? = null
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var batteryAppContext: Context? = null
+    private var lastBatteryLevel = -1
+    private var lastBatteryCharging = false
 
     @Volatile
     var onStatusEvent: ((String) -> Unit)? = null
+
+    private val _uiState = MutableStateFlow(SmartShareUiState())
+    val uiState: StateFlow<SmartShareUiState> = _uiState.asStateFlow()
+
+    private fun postStatus(msg: String) {
+        _uiState.update { state ->
+            state.copy(
+                running = handle != null,
+                statusMessage = msg,
+                pairedDevices = pairedDevices(),
+                discoveredPeers = discoveredPeers(),
+                shizukuReady = ClipboardBridge.isShizukuAvailable(),
+            )
+        }
+        onStatusEvent?.invoke(msg)
+    }
 
     fun start(context: Context) {
         if (handle != null) return
@@ -91,15 +157,34 @@ object SmartShareCoreBridge {
                             onImageChanged = { mime, bytes -> sendClipboardImage(mime, bytes) },
                             onFileUriCopied = { uri -> sendUris(appContext, listOf(uri)) },
                         )
+                        registerBatteryMonitor(appContext)
                     }
                     startEventPump(appContext, h)
-                    if (ClipboardBridge.isShizukuAvailable()) {
+                    val shizukuOk = ClipboardBridge.isShizukuAvailable()
+                    if (shizukuOk) {
                         ShizukuStreamer.grantBackgroundCapabilities(appContext)
                         DropOverlayController.refresh(appContext)
                     }
-                    Log.i(TAG, "SmartShare core started, id=${h.deviceId()}")
+                    val devId = h.deviceId()
+                    _uiState.update {
+                        it.copy(
+                            running = true,
+                            deviceId = devId,
+                            statusMessage = "SmartShare active on local Wi-Fi.",
+                            pairedDevices = pairedDevices(),
+                            discoveredPeers = discoveredPeers(),
+                            shizukuReady = shizukuOk,
+                        )
+                    }
+                    Log.i(TAG, "SmartShare core started, id=$devId")
                 } catch (e: Throwable) {
                     Log.e(TAG, "Failed to start SmartShare core", e)
+                    _uiState.update {
+                        it.copy(
+                            running = false,
+                            statusMessage = "Failed to start: ${e.message}",
+                        )
+                    }
                 }
             }
         }
@@ -108,6 +193,7 @@ object SmartShareCoreBridge {
     fun stop() {
         running = false
         ClipboardBridge.stopWatcher()
+        mainHandler.post { unregisterBatteryMonitor() }
         ioExecutor.execute {
             synchronized(lifecycleLock) {
                 activeRingtone?.stop()
@@ -116,8 +202,64 @@ object SmartShareCoreBridge {
                 handle?.stop()
                 handle?.close()
                 handle = null
+                _uiState.update {
+                    it.copy(
+                        running = false,
+                        pairingMode = false,
+                        activeTransfers = emptyList(),
+                        pendingPair = null,
+                        pendingTransfer = null,
+                        statusMessage = "Daemon stopped.",
+                    )
+                }
                 Log.i(TAG, "SmartShare core stopped")
             }
+        }
+    }
+
+    private fun registerBatteryMonitor(context: Context) {
+        if (batteryReceiver != null) return
+        val appCtx = context.applicationContext
+        batteryAppContext = appCtx
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                intent ?: return
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                if (level < 0) return
+                val pct = ((level * 100f) / scale).toInt().coerceIn(0, 100)
+                val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+                if (pct == lastBatteryLevel && charging == lastBatteryCharging) return
+                lastBatteryLevel = pct
+                lastBatteryCharging = charging
+                sendBatteryStatus(pct, charging)
+            }
+        }
+        batteryReceiver = receiver
+        val sticky = appCtx.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        sticky?.let { receiver.onReceive(appCtx, it) }
+    }
+
+    private fun unregisterBatteryMonitor() {
+        val r = batteryReceiver ?: return
+        try {
+            batteryAppContext?.unregisterReceiver(r)
+        } catch (_: Throwable) {}
+        batteryReceiver = null
+        batteryAppContext = null
+        lastBatteryLevel = -1
+    }
+
+    private fun sendBatteryStatus(level: Int, charging: Boolean) {
+        val h = handle ?: return
+        ioExecutor.execute {
+            try {
+                for (dev in h.pairedDevices()) {
+                    h.sendBatteryStatus(dev.deviceId, level.toUByte(), charging)
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -139,22 +281,99 @@ object SmartShareCoreBridge {
 
     private fun handleEvent(context: Context, ev: FfiNodeEvent) {
         when (ev) {
+            is FfiNodeEvent.PeerDiscovered -> {
+                _uiState.update { it.copy(discoveredPeers = discoveredPeers()) }
+            }
             is FfiNodeEvent.Paired -> {
-                onStatusEvent?.invoke("Paired with ${ev.device.name} (SAS ${ev.sasCode})")
+                _uiState.update { it.copy(pendingPair = null) }
+                postStatus("Paired with ${ev.device.name} (SAS ${ev.sasCode})")
+                if (lastBatteryLevel >= 0) {
+                    sendBatteryStatus(lastBatteryLevel, lastBatteryCharging)
+                }
+            }
+            is FfiNodeEvent.PairingRequested -> {
+                _uiState.update {
+                    it.copy(
+                        pendingPair = PendingPairPrompt(
+                            deviceId = ev.deviceId,
+                            name = ev.name,
+                            os = ev.os,
+                            sasCode = ev.sasCode,
+                        ),
+                        statusMessage = "Pairing request from ${ev.name} (SAS ${ev.sasCode})",
+                    )
+                }
+                onStatusEvent?.invoke("Pairing request from ${ev.name}")
+            }
+            is FfiNodeEvent.TransferOffered -> {
+                if (!ev.autoAccepted) {
+                    _uiState.update {
+                        it.copy(
+                            pendingTransfer = PendingTransferPrompt(
+                                transferId = ev.transferId,
+                                fromDeviceId = ev.fromDeviceId,
+                                fromName = ev.fromName,
+                                fileCount = ev.fileCount.toLong(),
+                                totalBytes = ev.totalBytes.toLong(),
+                            ),
+                            statusMessage = "${ev.fromName} wants to send ${ev.fileCount} file(s)",
+                        )
+                    }
+                }
+            }
+            is FfiNodeEvent.TransferProgress -> {
+                val done = ev.bytesDone.toLong()
+                val total = ev.totalBytes.toLong().coerceAtLeast(1L)
+                val item = TransferItemState(
+                    transferId = ev.transferId,
+                    fileIndex = ev.fileIndex.toLong(),
+                    relativePath = ev.relativePath,
+                    bytesDone = done,
+                    totalBytes = total,
+                    isSending = ev.direction == FfiTransferDirection.SEND,
+                    completed = done >= total,
+                )
+                _uiState.update { state ->
+                    val updated = state.activeTransfers
+                        .filterNot { it.transferId == item.transferId && it.fileIndex == item.fileIndex }
+                        .toMutableList()
+                    updated.add(0, item)
+                    state.copy(activeTransfers = updated.take(6))
+                }
+                if (item.completed) {
+                    mainHandler.postDelayed({
+                        _uiState.update { state ->
+                            state.copy(
+                                activeTransfers = state.activeTransfers.filterNot {
+                                    it.completed && it.transferId == item.transferId && it.fileIndex == item.fileIndex
+                                },
+                            )
+                        }
+                    }, 3500L)
+                }
+            }
+            is FfiNodeEvent.TransferCompleted -> {
+                val tid = ev.transferId
+                mainHandler.postDelayed({
+                    _uiState.update { state ->
+                        state.copy(activeTransfers = state.activeTransfers.filterNot { it.transferId == tid })
+                    }
+                }, 2500L)
+                postStatus("Transfer completed (${ev.fileCount} file(s))")
             }
             is FfiNodeEvent.ClipboardTextReceived -> {
                 mainHandler.post { ClipboardBridge.writeIncomingText(context, ev.text) }
-                onStatusEvent?.invoke("Clipboard synced from ${ev.fromName}")
+                postStatus("Clipboard synced from ${ev.fromName}")
             }
             is FfiNodeEvent.ClipboardImageReceived -> {
                 mainHandler.post { ClipboardBridge.writeIncomingImage(context, ev.mime, ev.bytes) }
-                onStatusEvent?.invoke("Image clipboard synced from ${ev.fromName}")
+                postStatus("Image clipboard synced from ${ev.fromName}")
             }
             is FfiNodeEvent.FileReceived -> {
                 val savedFile = File(ev.savedPath)
                 val (publicUri, mime) = publishToPublicDownloads(context, ev.relativePath, savedFile)
                 postFileNotification(context, ev.relativePath, savedFile, publicUri, mime)
-                onStatusEvent?.invoke("Received ${ev.relativePath} → Downloads/SmartShare")
+                postStatus("Received ${ev.relativePath} → Downloads/SmartShare")
             }
             is FfiNodeEvent.HandoffUrlReceived -> {
                 handleIncomingUrl(context, ev.fromName, ev.url, ev.title)
@@ -229,6 +448,18 @@ object SmartShareCoreBridge {
                     } catch (_: Throwable) {}
                 }
             }
+            is FfiNodeEvent.AppIconsRequested -> {
+                ioExecutor.execute {
+                    val icons = AppCatalog.renderAppIcons(
+                        context = context,
+                        packages = ev.packages,
+                        sizePx = ev.sizePx.toInt(),
+                    )
+                    try {
+                        handle?.fulfillAppIcons(ev.requestId, icons)
+                    } catch (_: Throwable) {}
+                }
+            }
             is FfiNodeEvent.LaunchAppOnDisplayRequested -> {
                 ioExecutor.execute {
                     val ok = if (ClipboardBridge.isShizukuAvailable()) {
@@ -251,13 +482,24 @@ object SmartShareCoreBridge {
                 }
             }
             is FfiNodeEvent.Error -> {
-                onStatusEvent?.invoke("Error: ${ev.message}")
+                postStatus("Error: ${ev.message}")
             }
             else -> {}
         }
     }
 
     fun isRunning(): Boolean = handle != null
+
+    fun refreshState() {
+        _uiState.update {
+            it.copy(
+                running = handle != null,
+                pairedDevices = pairedDevices(),
+                discoveredPeers = discoveredPeers(),
+                shizukuReady = ClipboardBridge.isShizukuAvailable(),
+            )
+        }
+    }
 
     fun pairedDevices(): List<FfiPairedDevice> = try {
         handle?.pairedDevices().orEmpty()
@@ -274,14 +516,63 @@ object SmartShareCoreBridge {
     fun setPairingMode(enabled: Boolean) {
         try {
             handle?.setPairingMode(enabled)
+            _uiState.update {
+                it.copy(
+                    pairingMode = enabled,
+                    statusMessage = if (enabled) "Accepting incoming pairing requests" else "Incoming pairing disabled",
+                )
+            }
         } catch (_: Throwable) {}
+    }
+
+    fun pairingUri(): String? = try {
+        handle?.pairingUri(null)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun approvePair(deviceId: String, accept: Boolean) {
+        _uiState.update { it.copy(pendingPair = null) }
+        ioExecutor.execute {
+            try {
+                handle?.approvePair(deviceId, accept)
+                postStatus(if (accept) "Approved pairing request" else "Declined pairing request")
+            } catch (e: Throwable) {
+                postStatus("Pairing decision failed: ${e.message}")
+            }
+        }
+    }
+
+    fun approveTransfer(transferId: String, accept: Boolean) {
+        _uiState.update { it.copy(pendingTransfer = null) }
+        ioExecutor.execute {
+            try {
+                handle?.approveTransfer(transferId, accept)
+                postStatus(if (accept) "Receiving incoming transfer…" else "Declined incoming transfer")
+            } catch (e: Throwable) {
+                postStatus("Transfer decision failed: ${e.message}")
+            }
+        }
+    }
+
+    fun unpair(deviceId: String) {
+        ioExecutor.execute {
+            try {
+                handle?.unpair(deviceId)
+                postStatus("Device unpaired")
+            } catch (e: Throwable) {
+                postStatus("Unpair failed: ${e.message}")
+            }
+        }
     }
 
     fun pairWithUri(uri: String): String {
         val h = handle ?: return "Start the SmartShare service first."
         return try {
             val paired = h.pairWithUri(uri)
-            "Paired with ${paired.name} (${paired.os}) [${paired.deviceId}]"
+            val msg = "Paired with ${paired.name} (${paired.os})"
+            postStatus(msg)
+            msg
         } catch (e: FfiException) {
             "Pairing failed: ${e.message}"
         } catch (e: Throwable) {
@@ -293,7 +584,9 @@ object SmartShareCoreBridge {
         val h = handle ?: return "Start the SmartShare service first."
         return try {
             val paired = h.pairWithAddr(addr)
-            "Paired with ${paired.name} [${paired.deviceId}]"
+            val msg = "Paired with ${paired.name}"
+            postStatus(msg)
+            msg
         } catch (e: Throwable) {
             "Pairing failed: ${e.message}"
         }
@@ -706,7 +999,7 @@ object SmartShareCoreBridge {
         val builder = Notification.Builder(context, RX_CHANNEL_ID)
             .setContentTitle("Saved to Downloads/SmartShare")
             .setContentText(relPath)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_smartshare)
             .setAutoCancel(true)
 
         if (contentUri != null) {

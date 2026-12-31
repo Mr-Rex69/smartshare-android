@@ -38,7 +38,7 @@ class SmartShareService : Service() {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("SmartShare active")
             .setContentText("Connected over local network for files & Universal Clipboard")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_smartshare)
             .setOngoing(true)
             .build()
         startForeground(NOTIFICATION_ID, notification)
