@@ -7,6 +7,7 @@ import android.app.Person
 import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 import android.util.Log
 import uniffi.smartshare_core.FfiCallState
 import java.lang.ref.WeakReference
@@ -154,17 +155,37 @@ class SmartShareNotificationListener : NotificationListenerService() {
             }
         }
 
+        val telState = SmartShareCoreBridge.currentTelephonyState
+        val isMissedNotif = telState == TelephonyManager.CALL_STATE_IDLE &&
+            answerPi == null && declinePi == null &&
+            (title.contains("missed call", ignoreCase = true) ||
+                body.contains("missed call", ignoreCase = true) ||
+                sbn.tag?.contains("missed", ignoreCase = true) == true)
+        if (isMissedNotif) {
+            return
+        }
+
         val callType = notif.extras?.getInt("android.callType", 0) ?: 0
-        val state = if (answerPi != null || declinePi != null || callType == Notification.CallStyle.CALL_TYPE_INCOMING) {
-            FfiCallState.RINGING
-        } else {
-            FfiCallState.ACTIVE
+        // Trust TelephonyManager first for cellular calls so ringing is never misclassified as ACTIVE.
+        val state = when (telState) {
+            TelephonyManager.CALL_STATE_RINGING -> FfiCallState.RINGING
+            TelephonyManager.CALL_STATE_OFFHOOK -> FfiCallState.ACTIVE
+            else -> if (
+                answerPi != null ||
+                declinePi != null ||
+                callType == Notification.CallStyle.CALL_TYPE_INCOMING ||
+                notif.fullScreenIntent != null
+            ) {
+                FfiCallState.RINGING
+            } else {
+                FfiCallState.ACTIVE
+            }
         }
         val callerName = title.ifBlank { extractCallerPersonName(notif) ?: "Incoming call" }
         val callerNumber = body.ifBlank { "" }
         Log.i(
             "SmartShareCall",
-            "call notif pkg=${sbn.packageName} state=$state callType=$callType answer=${answerPi != null} decline=${declinePi != null} end=${endPi != null} mute=${mutePi != null} actions=${notif.actions?.map { it.title?.toString() }}",
+            "call notif pkg=${sbn.packageName} state=$state tel=$telState callType=$callType fs=${notif.fullScreenIntent != null} answer=${answerPi != null} decline=${declinePi != null} end=${endPi != null} mute=${mutePi != null} actions=${notif.actions?.map { it.title?.toString() }}",
         )
         val info = ActiveCallInfo(
             callerName = callerName,
@@ -176,7 +197,10 @@ class SmartShareNotificationListener : NotificationListenerService() {
             mutePi = mutePi,
         )
         val prev = activeCalls.put(sbn.key, info)
+        lastCallerName = callerName
+        lastCallerNumber = callerNumber
         if (prev == null || prev.state != state || prev.callerName != callerName || prev.callerNumber != callerNumber) {
+            lastDispatchedState = state
             SmartShareCoreBridge.sendCallEvent(state, callerName, callerNumber)
         }
     }
@@ -204,6 +228,36 @@ class SmartShareNotificationListener : NotificationListenerService() {
         private val locallyDismissingKeys: MutableSet<String> =
             Collections.synchronizedSet(mutableSetOf())
         private val activeCalls = ConcurrentHashMap<String, ActiveCallInfo>()
+        @Volatile
+        private var lastCallerName: String = "Incoming call"
+        @Volatile
+        private var lastCallerNumber: String = ""
+        @Volatile
+        private var lastDispatchedState: FfiCallState? = null
+
+        fun onTelephonyStateChanged(state: FfiCallState) {
+            if (state == FfiCallState.ENDED) {
+                activeCalls.clear()
+                if (lastDispatchedState != null && lastDispatchedState != FfiCallState.ENDED) {
+                    val name = lastCallerName
+                    val num = lastCallerNumber
+                    lastDispatchedState = FfiCallState.ENDED
+                    lastCallerName = "Incoming call"
+                    lastCallerNumber = ""
+                    SmartShareCoreBridge.sendCallEvent(FfiCallState.ENDED, name, num)
+                }
+                return
+            }
+            val current = activeCalls.values.firstOrNull()
+            val name = current?.callerName ?: lastCallerName
+            val num = current?.callerNumber ?: lastCallerNumber
+            lastCallerName = name
+            lastCallerNumber = num
+            if (lastDispatchedState != state) {
+                lastDispatchedState = state
+                SmartShareCoreBridge.sendCallEvent(state, name, num)
+            }
+        }
 
         fun dismissFromRemote(key: String) {
             val svc = instanceRef?.get() ?: return

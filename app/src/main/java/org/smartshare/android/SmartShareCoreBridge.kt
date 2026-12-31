@@ -27,6 +27,8 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.telecom.TelecomManager
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.util.Log
 import android.view.KeyEvent
 import android.webkit.MimeTypeMap
@@ -108,6 +110,11 @@ object SmartShareCoreBridge {
     private var activeRingtone: Ringtone? = null
     private var batteryReceiver: BroadcastReceiver? = null
     private var batteryAppContext: Context? = null
+    private var telephonyManager: TelephonyManager? = null
+    private var telephonyCallback: TelephonyCallback? = null
+    @Volatile
+    var currentTelephonyState: Int = TelephonyManager.CALL_STATE_IDLE
+        private set
     private var lastBatteryLevel = -1
     private var lastBatteryCharging = false
     private var lastAppsRefreshMs = 0L
@@ -172,6 +179,7 @@ object SmartShareCoreBridge {
                             onFileUriCopied = { uri -> sendUris(appContext, listOf(uri)) },
                         )
                         registerBatteryMonitor(appContext)
+                        registerTelephonyMonitor(appContext)
                     }
                     startEventPump(appContext, h)
                     val shizukuOk = ClipboardBridge.isShizukuAvailable()
@@ -207,7 +215,10 @@ object SmartShareCoreBridge {
     fun stop() {
         running = false
         ClipboardBridge.stopWatcher()
-        mainHandler.post { unregisterBatteryMonitor() }
+        mainHandler.post {
+            unregisterBatteryMonitor()
+            unregisterTelephonyMonitor()
+        }
         ioExecutor.execute {
             synchronized(lifecycleLock) {
                 activeRingtone?.stop()
@@ -267,6 +278,56 @@ object SmartShareCoreBridge {
         batteryReceiver = null
         batteryAppContext = null
         lastBatteryLevel = -1
+    }
+
+    private fun registerTelephonyMonitor(context: Context) {
+        if (telephonyCallback != null) return
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "READ_PHONE_STATE not granted; relying on notification call state only")
+            return
+        }
+        val tm = context.getSystemService(TelephonyManager::class.java) ?: return
+        val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+            override fun onCallStateChanged(state: Int) {
+                currentTelephonyState = state
+                val label = when (state) {
+                    TelephonyManager.CALL_STATE_RINGING -> "RINGING"
+                    TelephonyManager.CALL_STATE_OFFHOOK -> "OFFHOOK"
+                    else -> "IDLE"
+                }
+                Log.i("SmartShareCall", "TelephonyCallback state=$label")
+                when (state) {
+                    TelephonyManager.CALL_STATE_RINGING ->
+                        SmartShareNotificationListener.onTelephonyStateChanged(FfiCallState.RINGING)
+                    TelephonyManager.CALL_STATE_OFFHOOK ->
+                        SmartShareNotificationListener.onTelephonyStateChanged(FfiCallState.ACTIVE)
+                    else ->
+                        SmartShareNotificationListener.onTelephonyStateChanged(FfiCallState.ENDED)
+                }
+            }
+        }
+        try {
+            tm.registerTelephonyCallback(context.mainExecutor, cb)
+            telephonyManager = tm
+            telephonyCallback = cb
+            currentTelephonyState = tm.callState
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed registering TelephonyCallback: ${e.message}")
+        }
+    }
+
+    private fun unregisterTelephonyMonitor() {
+        val cb = telephonyCallback ?: return
+        try {
+            telephonyManager?.unregisterTelephonyCallback(cb)
+        } catch (_: Throwable) {}
+        telephonyCallback = null
+        telephonyManager = null
+        currentTelephonyState = TelephonyManager.CALL_STATE_IDLE
     }
 
     private fun sendBatteryStatus(level: Int, charging: Boolean) {
@@ -736,7 +797,36 @@ object SmartShareCoreBridge {
             FfiCallActionKind.MUTE -> "mute"
             FfiCallActionKind.DIAL -> "dial"
         }
-        Log.i("SmartShareCall", "handleIncomingCallAction($name)")
+        Log.i("SmartShareCall", "handleIncomingCallAction($name) telephonyState=$currentTelephonyState")
+
+        val isCellular = currentTelephonyState != TelephonyManager.CALL_STATE_IDLE
+        val hasAnswerPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        // For cellular calls, TelecomManager is the authoritative API on Samsung One UI / Android 12+
+        // (avoids flaky localized notification buttons or BAL-blocked Activity PendingIntents).
+        if (isCellular && hasAnswerPerm && (name == "answer" || name == "decline" || name == "end")) {
+            val tm = context.getSystemService(TelecomManager::class.java)
+            if (tm != null) {
+                try {
+                    val ok = if (name == "answer") {
+                        tm.acceptRingingCall()
+                        true
+                    } else {
+                        tm.endCall()
+                    }
+                    Log.i("SmartShareCall", "TelecomManager($name) [primary] -> $ok")
+                    if (ok) {
+                        onStatusEvent?.invoke("Call action: $name")
+                        return
+                    }
+                } catch (e: Throwable) {
+                    Log.w("SmartShareCall", "TelecomManager($name) [primary] failed", e)
+                }
+            }
+        }
 
         if (name != "dial" && SmartShareNotificationListener.invokeCallAction(name)) {
             onStatusEvent?.invoke("Call action: $name")
@@ -754,11 +844,7 @@ object SmartShareCoreBridge {
             }
         }
 
-        val hasAnswerPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ANSWER_PHONE_CALLS,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasAnswerPerm && (name == "answer" || name == "decline" || name == "end")) {
+        if (!isCellular && hasAnswerPerm && (name == "answer" || name == "decline" || name == "end")) {
             val tm = context.getSystemService(TelecomManager::class.java)
             if (tm != null) {
                 try {
@@ -768,16 +854,16 @@ object SmartShareCoreBridge {
                     } else {
                         tm.endCall()
                     }
-                    Log.i("SmartShareCall", "TelecomManager($name) -> $ok")
+                    Log.i("SmartShareCall", "TelecomManager($name) [fallback] -> $ok")
                     if (ok) {
                         onStatusEvent?.invoke("Call action: $name")
                         return
                     }
                 } catch (e: Throwable) {
-                    Log.w("SmartShareCall", "TelecomManager($name) failed", e)
+                    Log.w("SmartShareCall", "TelecomManager($name) [fallback] failed", e)
                 }
             }
-        } else if (name == "answer" || name == "decline" || name == "end") {
+        } else if (!hasAnswerPerm && (name == "answer" || name == "decline" || name == "end")) {
             Log.w("SmartShareCall", "ANSWER_PHONE_CALLS not granted; falling back to Shizuku")
         }
 
