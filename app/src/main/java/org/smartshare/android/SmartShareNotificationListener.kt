@@ -68,6 +68,7 @@ class SmartShareNotificationListener : NotificationListenerService() {
 
         SmartShareCoreBridge.sendNotification(
             id = sbn.key,
+            packageName = sbn.packageName,
             appName = appName,
             title = title,
             body = body,

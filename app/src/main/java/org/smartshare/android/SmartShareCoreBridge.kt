@@ -637,12 +637,13 @@ object SmartShareCoreBridge {
         title: String,
         body: String,
         canReply: Boolean,
+        packageName: String? = null,
     ) {
         val h = handle ?: return
         ioExecutor.execute {
             try {
                 for (dev in h.pairedDevices()) {
-                    h.sendNotification(dev.deviceId, id, appName, title, body, canReply)
+                    h.sendNotification(dev.deviceId, id, packageName, appName, title, body, canReply)
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Notification sync failed", e)
